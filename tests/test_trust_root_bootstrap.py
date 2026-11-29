@@ -171,7 +171,11 @@ ALLOWED_PATHS = frozenset((
     "tests/test_cross_source_status_exposure.py",
     "tests/test_football_model_v2.py",
     "models/football_model_v2.py",
-    "docs/football-v2-shadow.md"))
+    "docs/football-v2-shadow.md",
+    # prospective football shadow capture and coverage guard regressions
+    "tools/football_shadow_capture.py",
+    "tests/test_football_shadow_capture.py",
+    "tests/test_prospective_coverage_guard.py"))
 
 
 @pytest.fixture(scope="session", autouse=True)
