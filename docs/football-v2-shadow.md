@@ -72,7 +72,9 @@ V1 审计（本机 `reports/phase6b/football-v1-mathematical-audit/`）确认：
 （canonical `paired_bootstrap`，2000 次）95% CI：Brier **[−0.0008, +0.0089]**、
 LogLoss **[−0.0006, +0.0142]**——**均含 0，改进不显著**。
 
-**既有报告差异的裁决**（Phase 6-C Workstream B）：
+**既有报告差异的裁决**（Phase 6-C Workstream B；Phase 7-A 贡献者契约改为
+as-of 语义后**单次复验**：全部指标与下表逐位一致——真实队列 113 独立物理
+事件、0 冲突，契约修正未改变合格队列或结果）：
 
 1. **draw AUC 0.4411 vs 0.4475**：存储百分比概率不总满足和=100
    （113 行中 16 行=99、22 行=101）。canonical `validate_row` 按和归一化
@@ -88,22 +90,41 @@ LogLoss **[−0.0006, +0.0142]**——**均含 0，改进不显著**。
 物理事件去重（本队列 113 Canonical = 113 独立物理事件，0 冲突——已知两对
 足球重复 Canonical 各只有一支进入本队列）、自斥、零参数拟合。
 
-## 4. 前瞻影子捕获（`tools.football_shadow_capture`）
+## 4. 前瞻影子捕获（`tools.football_shadow_capture`，Phase 7-A 修正后契约）
 
 - `capture`（默认拒绝，需 `--enable` 或环境变量
   `DSL_FOOTBALL_SHADOW_CAPTURE_ENABLED=true`）：对刷新物化的真实 V1 快照
-  建立配对影子记录；证据截点 = V1 快照 `generated_at`（V1/V2 共享）；
-  `actual_candidate_generated_at` 取真实时钟，**绝不倒填**；开赛时间未知、
-  时钟已过开赛、V1 快照不严格早于开赛、物理身份歧义（同一物理事件存在第二条
-  Canonical 记录）一律拒绝；影子记录按 `shadow_prediction_id` 独占创建、
-  内容摘要锁定、不可覆盖；输出目录在 `data/` 内一律拒绝。
-- `evaluate`：赛果落定后，按既有不可变评估行/结算证据（同一
-  `final_score` / `result_fingerprint`）绑定 V1 与 V2；V1 快照摘要被改写即拒绝；
-  赛果与比分矛盾即拒绝；重复评估幂等；产物分类恒为
-  `PAIRED_EXPERIMENTAL_EVALUATION`（实验记录，绝不进入生产评估行/校准库）。
-- 隔离验收（合成夹具）验证完整生命周期：捕获 → 不可变配对预测 → 赛果落定 →
-  配对评估 → 重复调用零重复。**合成夹具不构成真实前瞻捕获**；真实捕获需
-  `reports/phase6c/authorization/phase6c-operating-plan.md` B 项的单独授权。
+  建立配对影子记录；证据截点 = V1 快照 `generated_at`（V1/V2 共享）。
+- **逐目标真实时钟**：批内每个目标独立取钟；候选概率计算前校验；**提交
+  工件前再次取钟复核开赛**（批处理中越过开赛 → 拒绝零落盘）；
+  `actual_candidate_generated_at` 取真实时钟，**绝不倒填**；时序差异
+  `capture_timing_discrepancy` 显式记录（绝不把后算冒充同步预测）。
+- **快照身份完整核验**：精确 Canonical ID、精确快照 ID、模型版本、sport、
+  竞赛身份、主客方向、快照自带开赛 vs 当前开赛、生成时刻、摘要、完整概率
+  类别——任一失配拒绝；Canonical ID 相同不足以证明快照身份。
+- **共享贡献者契约**：与走查共用 `validate_contributor_row` /
+  `assemble_asof_contributors`（`prediction < kickoff < settled < 截点`；
+  as-of 去重/冲突；贡献者评估行 id + 证据摘要留痕）。
+- **拒绝门**：开赛未知、任一时钟已过开赛、V1 快照不严格早于开赛或生成于
+  未来、λ/概率非法、身份歧义（Canonical 北京比赛日 + 同两队存在第二条
+  Canonical 记录，含开赛未知的 500j 孪生）。
+- **工件安全**：输出目录解析后进 `data/` 或触及受保护存储名一律拒绝；
+  原子独占创建（临时文件 + fsync + `os.link`，崩溃安全）；同 ID 异内容
+  拒绝覆盖；已捕获目标重复捕获返回显式 `ALREADY_CAPTURED`（保留原预测与
+  原时间戳）；`repository_commit_sha` 与 `candidate_implementation_digest`
+  分别记录；生效数学配置（含 Dixon-Coles 设置与 Python 版本）随工件捕获。
+- **读取一致性**：捕获前要求刷新标记可读且无活动写者（缺标记/`IN_PROGRESS`
+  → 拒绝）；记录 generation 与七库摘要，批后逐字节复核（不一致显式上报）。
+- `evaluate`：按既有不可变评估行 + 结算行（**三向 ID 绑定**、主客方向一致、
+  重算 `result_fingerprint` 双比对、结算时序、候选概率合法性）绑定 V1 与 V2；
+  V1 快照摘要被改写即拒绝；赛果冲突拒绝；配对评估身份稳定
+  （`sha256(shadow_prediction_id)`）——同一影子预测只允许一份已接受评估，
+  指纹冲突 → `CONFLICTING_RESULT_NO_DUPLICATE_PAIR`；产物分类恒为
+  `PAIRED_EXPERIMENTAL_EVALUATION`（绝不进入生产评估行/校准库）。
+- 隔离验收（合成夹具 + 注入时钟）覆盖 17 项必需回归（含跨批开赛越过、
+  快照身份失配、未来冲突不泄漏、研究/捕获一致性、原子不可变、一致性门）。
+  **合成夹具不构成真实前瞻捕获**；真实捕获需
+  `reports/phase7a/authorization/prospective-operating-plan.md` B 项授权。
 
 ## 5. 结论与晋升
 

@@ -1597,6 +1597,49 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
   先于 XML 兜底候选）；对已跟踪记录的赛程证据补全走更新路径（守卫之前），
   反向对的失配侧 `HOME_AWAY_ORIENTATION_CONFLICT` fail-closed，赛程证据因此
   **绝不**引入重复预测捕获，也**绝不**归并既有反向对。
+- **逐目标真实时钟与提交前复核**（Phase 7-A）：影子捕获批内每个目标独立取
+  带时区时钟（绝不复用批首时刻）；候选概率计算前校验该时刻；**提交不可变
+  工件前再次取钟复核开赛**（`KICKOFF_CROSSED_BEFORE_ARTIFACT_COMMIT` 拒绝，
+  零写入）；`actual_candidate_generated_at` 保留真实捕获时刻，绝不倒填；
+  生产用物理时钟，注入时钟仅限隔离测试。
+- **贡献者时序链完整且按截点评估**（`validate_contributor_row` /
+  `assemble_asof_contributors`，走查与捕获**共用同一实现**）：
+  `historical_prediction_at < historical_kickoff_at < historical_settled_at
+  < target_prediction_cutoff` 全链严格；时间缺失/畸形/naive 拒绝；比分非法
+  拒绝；去重/冲突**只按目标截点可得证据评估**——更晚才出现的冲突记录
+  **绝不**回溯压制更早目标已作出的合法贡献；贡献者保留评估行 id 与证据摘要
+  （`contributor_evidence_digest`）。研究/捕获贡献者一致性是必需回归
+  （`RESEARCH_AND_CAPTURE_CONTRIBUTOR_PARITY`）。数学常数冻结：α=1、
+  全局先验 2.7、缩放 [0.5, 2.0]——不为历史分数调参。
+- **快照身份 ≠ Canonical ID**：捕获前逐项核验精确快照 ID、模型版本、sport、
+  竞赛身份、主客方向、快照自带开赛时刻 vs 当前核验开赛时刻、生成时刻、
+  摘要与完整概率类别；开赛变更不可安全调和即拒绝该目标
+  （`ORIGINAL_SNAPSHOT_KICKOFF_MISMATCH` / `ORIGINAL_SNAPSHOT_TEAM_DIRECTION_MISMATCH`）。
+- **物理事件键的日期必须是北京时区换算**：由 aware 时间戳解析后
+  `astimezone` 到北京取自然日；**绝不用裸字符串切片**做权威日期换算
+  （UTC 串 `[:10]` 会给出错误的分组日）；同一时刻不同偏移 → 同一键。
+  身份歧义排除按 Canonical 北京比赛日（`date` 字段）+ 双方队名（顺序无关），
+  开赛未知的孪生（如 500j 组）仍参与判定。
+- **严格配对验证**（`_evaluate_one`）：复用 `utils.settlements.result_fingerprint`
+  / `outcome_from_score`——重算指纹并与评估行+结算行双比对（非空指纹不足为凭）；
+  快照/结算/评估三向 ID 绑定、主客方向、结算时序、候选概率合法性逐项核验；
+  缺结算证据拒绝。配对评估身份 `paired_evaluation_id = sha256(shadow_prediction_id)`
+  **稳定**：同一影子预测只允许一份已接受评估工件，指纹冲突 →
+  `CONFLICTING_RESULT_NO_DUPLICATE_PAIR` 拒绝且不覆盖既有实验证据。
+- **工件与运行安全**：输出目录解析后进入 `data/` 或触及受保护存储/旁车名
+  一律拒绝；文件名只允许受控摘要模式；原子独占创建（临时文件 + fsync +
+  `os.link` 独占落定，崩溃不留半截正式工件；不支持硬链接时退回独占创建写）；
+  已捕获目标重复捕获返回**显式** `ALREADY_CAPTURED`（保留原预测与原时间戳，
+  绝不生成同 ID 冲突新时间戳）；`repository_commit_sha`（真实提交身份）与
+  `candidate_implementation_digest`（单模块摘要）分别记录，**绝不**混称；
+  捕获前要求刷新标记可读且无活动写者（`IN_PROGRESS` / 缺标记 → 拒绝），
+  记录 generation 与七库摘要、批后逐字节复核（不一致显式上报）。
+- **跨刷新抑制必须度量**：同刷新固定处理顺序不可达 ≠ 跨刷新不可达——
+  「刷新 1 XML-only（开赛未知）存活 → 刷新 2 live（开赛已知）被守卫拒绝」
+  的情形已在隔离中复现（`tests/test_prospective_coverage_guard.py`），
+  被抑制的可预测机会以 `SUPPRESSED_NO_KNOWN_KICKOFF_RECORD` 显式计数可见；
+  保持保守拒绝，不归并、不转移快照、不交换方向价格、不剥编号前缀；
+  需要独立源身份证据时提出精确证据请求而非猜测。
 
 ---
 
