@@ -31,7 +31,33 @@ V1 审计（本机 `reports/phase6b/football-v1-mathematical-audit/`）确认：
 **点时特征边界**：攻防评分未持久化，本候选只使用评估行里已有的
 λ/联赛/Elo/`settled_at`/比分——绝不从今天的 `team_strength.json` 重建历史输入。
 
-## 3. 回溯走查结果（113 场，RETROSPECTIVE_WALK_FORWARD_RESEARCH）
+### 2.1 因果完整性契约（强制，fail-closed）
+
+- **时间**：一律解析为带时区 datetime 并归一 UTC 比较，绝不比较 ISO 字符串
+  （不同偏移的字符串序 ≠ 时间序）；缺失/畸形/naive 一律拒绝，绝不编造偏移。
+- **因果边界**：`settled_at < prediction_generated_at` 严格；恰在截点结算的不入先验。
+- **可辩护时序**：被评分行必须 `prediction_generated_at < kickoff_at`；
+  贡献者必须 `settled_at > kickoff_at`。
+- **贡献者完整性**：物理赛事（北京开赛日 + 两队，顺序无关）至多贡献一次；
+  目标自身物理事件（含孪生）绝不进入自己的先验；总进球只来自行自身不可变
+  `final_score`（无调用方注入通道）；同物理事件比分冲突 → 全部拒绝（不任选）；
+  缺有效比分的行可被评分但不贡献。
+- **数值输入**：λ/先验必须有限正数（NaN/inf/≤0/非数值/bool 拒绝，绝不静默截断）；
+  输出概率必须归一（0≤p≤1 且和为 1）。
+
+### 2.2 单侧 λ 上限的等比保持局限（显式文档化）
+
+缩放后单侧 λ 触到 [0.05, 6.0] 稳定性边界时，主客**等比关系不再保持**
+（另一侧仍按比例缩放）。该局限按原样保留（不改变候选数学、不改 α/先验/
+缩放上限），但每次输出显式携带 `ratio_preserved` 布尔与 `scaling_note`
+（`RATIO_PRESERVED` / `PER_SIDE_CAP_BOUND_RATIO_ADJUSTED`），调用方与报告
+绝不能默认比例未变。
+
+## 3. 修正后的回溯走查结果（113 场，RETROSPECTIVE_WALK_FORWARD_RESEARCH）
+
+> 单次重算政策：因果修正后**恰好重算一次**，不对结果调参。概率口径统一为
+> 「按和归一化到 1」（canonical `validate_row` 约定）；指标、配对差与自助区间
+> 共用同一合格队列与同一概率集。
 
 | 指标 | V1（`football-coldstart-1`） | V2 shadow |
 | --- | ---: | ---: |
@@ -39,15 +65,47 @@ V1 审计（本机 `reports/phase6b/football-v1-mathematical-audit/`）确认：
 | multiclass Brier | 0.6331 | **0.6294** |
 | LogLoss | 1.0500 | **1.0436** |
 | macro ECE | 0.0677 | 0.0960 |
-| draw AUC | 0.4475 | **0.5386** |
+| draw AUC | 0.4411 | **0.5386** |
 | argmax 平局数 | 0 | 2 |
 
-配对自助（canonical `paired_bootstrap`，2000 次）：V1−V2 的 Brier 差 +0.0037
-（95% CI **[−0.0008, +0.0089]**）、LogLoss 差 +0.0059（CI [−0.0013, +0.0140]) ——
-**区间均含 0，改进不显著**。泄漏守卫：严格 `settled_at < prediction_generated_at`、
-逐联赛先验计数单调、自 excl、零参数拟合。
+配对差（确定性逐行 V1−V2）：Brier +0.0037、LogLoss +0.0064；配对自助
+（canonical `paired_bootstrap`，2000 次）95% CI：Brier **[−0.0008, +0.0089]**、
+LogLoss **[−0.0006, +0.0142]**——**均含 0，改进不显著**。
 
-## 4. 结论与晋升
+**既有报告差异的裁决**（Phase 6-C Workstream B）：
+
+1. **draw AUC 0.4411 vs 0.4475**：存储百分比概率不总满足和=100
+   （113 行中 16 行=99、22 行=101）。canonical `validate_row` 按和归一化
+   → **0.4411**（权威值）；6-B 走查用裸 `/100` → 0.4475。本文件采用归一化口径。
+2. **LogLoss 差 0.0059 vs 0.0064**：6-B 配对自助消费裸 `/100` 概率而展示指标
+   用归一化概率。统一口径后**确定性配对差 = 展示指标差（+0.0064）**；
+   自助只提供区间（MC 抽样），点差以确定性值为准。
+3. **并列处理**：Mann-Whitney AUC、并列计 0.5（文档化）。
+4. **配对队列一致性**：指标、基线、配对差、自助全部使用**同一** 113 行合格队列
+   （脚本断言四者行数一致）。
+
+泄漏守卫（修正后全部成立）：UTC 归一时间边界、逐联赛先验计数单调、
+物理事件去重（本队列 113 Canonical = 113 独立物理事件，0 冲突——已知两对
+足球重复 Canonical 各只有一支进入本队列）、自斥、零参数拟合。
+
+## 4. 前瞻影子捕获（`tools.football_shadow_capture`）
+
+- `capture`（默认拒绝，需 `--enable` 或环境变量
+  `DSL_FOOTBALL_SHADOW_CAPTURE_ENABLED=true`）：对刷新物化的真实 V1 快照
+  建立配对影子记录；证据截点 = V1 快照 `generated_at`（V1/V2 共享）；
+  `actual_candidate_generated_at` 取真实时钟，**绝不倒填**；开赛时间未知、
+  时钟已过开赛、V1 快照不严格早于开赛、物理身份歧义（同一物理事件存在第二条
+  Canonical 记录）一律拒绝；影子记录按 `shadow_prediction_id` 独占创建、
+  内容摘要锁定、不可覆盖；输出目录在 `data/` 内一律拒绝。
+- `evaluate`：赛果落定后，按既有不可变评估行/结算证据（同一
+  `final_score` / `result_fingerprint`）绑定 V1 与 V2；V1 快照摘要被改写即拒绝；
+  赛果与比分矛盾即拒绝；重复评估幂等；产物分类恒为
+  `PAIRED_EXPERIMENTAL_EVALUATION`（实验记录，绝不进入生产评估行/校准库）。
+- 隔离验收（合成夹具）验证完整生命周期：捕获 → 不可变配对预测 → 赛果落定 →
+  配对评估 → 重复调用零重复。**合成夹具不构成真实前瞻捕获**；真实捕获需
+  `reports/phase6c/authorization/phase6c-operating-plan.md` B 项的单独授权。
+
+## 5. 结论与晋升
 
 - `FOOTBALL_V2_INCREMENTAL_VALUE = PRELIMINARY`：Brier/LogLoss 点估计略优但
   不显著；draw AUC 由 <0.5 转为 >0.5 值得继续观察；ECE 变差。
@@ -55,10 +113,16 @@ V1 审计（本机 `reports/phase6b/football-v1-mathematical-audit/`）确认：
   `reports/phase6b/prospective-shadow-readiness/promotion-criteria.md` 的事前门。
 - 本候选的意义在于**机制验证**：联赛环境先验是可因果化、可解释、零拟合的
   最小增量；若未来前瞻队列成立，它是第一个待测对象。
+- 候选数学在完整性修正后**冻结**：后续改动只允许因果/数值契约修复，
+  不得为改善历史分数调整 α、全局先验或缩放上限。
 
-## 5. 测试
+## 6. 测试
 
-`tests/test_football_model_v2.py`：因果性（只允许 settled_at < as_of 的真实比分
-入先验）、空先验收缩、等比缩放与有界缩放因子、概率合法性、确定性、
-无赔率输入（签名级断言）、缺特征行排除、顺序无关、无比分不入池、
-版本命名空间隔离（生产版本不变）。
+`tests/test_football_model_v2.py`（24 项）：因果性、UTC 偏移等价与混合时区
+无泄漏、畸形/naive 时间拒绝、截点结算排除、赛后代预测拒绝、自斥、物理事件
+去重与冲突 fail-closed、比分溯源（无注入通道）、非法数值输入拒绝、极端缩放
+与触界比别注记、顺序无关、概率归一化、版本命名空间隔离。
+`tests/test_football_shadow_capture.py`（11 项）：默认拒绝、赛前捕获合同字段、
+幂等与不可变、赛后拒绝、开赛未知拒绝、身份歧义拒绝、`data/` 内输出拒绝、
+完整生命周期（捕获 → 赛果 → 配对评估 → 幂等）、V1 摘要被改写拒绝、
+赛果矛盾拒绝、摘要校验。

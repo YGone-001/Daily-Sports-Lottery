@@ -1545,6 +1545,61 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
 
 ---
 
+### 4.47 足球 V2 因果完整性契约与前瞻影子捕获
+
+- **时间必须 UTC 归一比较**（`models.football_model_v2`）：走查与先验一律把
+  时间解析为**带时区 datetime 并归一 UTC** 后比较，**绝不**比较 ISO 字符串
+  （不同偏移下字符串序 ≠ 时间序，曾构成真实未来泄漏通道）。缺失、畸形、naive
+  时间一律 fail-closed 拒绝，绝不编造时区偏移。
+- **因果边界严格**：先验贡献者必须 `settled_at < prediction_generated_at`
+  （同一时刻不算；等价时刻不同偏移同样不算）；恰在预测截点结算的不进入先验。
+  可辩护时序：被评分行必须 `prediction_generated_at < kickoff_at`
+  （`POST_KICKOFF_PREDICTION_REJECTED`）；贡献者必须 `settled_at > kickoff_at`
+  （`CHRONOLOGY_VIOLATION`）。
+- **贡献者完整性**：物理赛事（北京开赛日 + 双方队名，顺序无关）至多贡献一次；
+  目标行自身物理事件（含重复 Canonical 孪生）绝不进入自己的先验；同物理事件
+  比分冲突时**全部拒绝**贡献（`CONTRIBUTOR_SCORE_CONFLICT`），绝不任选一条；
+  缺有效比分的行可被评分但绝不贡献；总进球只来自行自身不可变 `final_score`，
+  **绝不**接受调用方注入的总进球映射（无 `final_score_totals` 参数）。
+- **数值输入完整性**：λ、先验必须为**有限正数**（NaN/inf/≤0/非数值/bool 一律
+  `InvalidNumericInputError`，绝不静默截断——旧行为曾把 NaN λ 变成 0.05、
+  inf λ 变成 6.0）；输出概率必须 0≤p≤1 且和为 1，否则拒绝落盘。
+- **单侧 λ 触界的等比保持局限必须显式陈述**：缩放后单侧 λ 触到 [0.05, 6.0]
+  稳定性边界时等比关系不再保持；数学按原样保留（不改 α=1、全局先验 2.7、
+  缩放因子 [0.5,2.0]），但每次输出必须携带 `ratio_preserved` 与 `scaling_note`，
+  报告不得默认比例未变。
+- **评估口径必须单一**：指标、配对差、基线与配对自助必须共用**同一**合格队列
+  与**同一**概率集（百分比按和归一化到 1，即 canonical `validate_row` 约定）。
+  存储百分比不总满足和=100；裸 `/100` 与归一化是**两种不同口径**，不得混用
+  （0.4411 与 0.4475 的 draw AUC 差异即来源于此；LogLoss 配对差 0.0059 vs
+  0.0064 同理）。确定性配对差是点差的权威值；自助只提供区间。
+- **研究重算一次**：因果修正后对既有历史研究**恰好重算一次**（已执行，113/113
+  合格、0 排除、0 身份冲突、113 独立物理事件），不对结果调参、不改 α/先验/
+  上限来改善分数；候选数学在完整性修正后**冻结**。
+- **前瞻影子捕获（`tools.football_shadow_capture`）**：默认拒绝（需显式
+  `--enable` 或 `DSL_FOOTBALL_SHADOW_CAPTURE_ENABLED=true`；软件开关不是操作者
+  批准）；证据截点 = V1 快照 `generated_at`（V1/V2 共享）；先验贡献者只来自
+  不可变评估行中 `settled_at < 截点` 的真实全场比分；`actual_candidate_generated_at`
+  取捕获时真实时钟（`get_beijing_now()`），**绝不**倒填为 V1 时间戳；开赛未知、
+  任一时钟已过开赛、V1 快照不严格早于开赛、同一物理事件存在第二条 Canonical
+  记录（身份歧义）一律拒绝；影子记录按 `shadow_prediction_id` 独占创建、
+  内容摘要锁定、不可覆盖；输出目录在 `data/` 内一律拒绝；绝不写七个受保护存储。
+- **配对评估只消费既有赛果证据**：绑定既有结算/评估行的同一
+  `final_score` / `result_fingerprint`；V1 快照摘要与捕获时不一致即拒绝
+  （`ORIGINAL_V1_SNAPSHOT_MUTATED`）；赛果与比分矛盾即拒绝；重复评估幂等；
+  产物分类恒为 `PAIRED_EXPERIMENTAL_EVALUATION`，**绝不**进入生产评估行、
+  结算或校准存储；不新建第二套赛果引擎。
+- **准入守卫证据可见性**（`utils.scraper._admit_market_candidates`）：重复候选
+  证据必须暴露 `candidate_kickoff_time_known` / `counterpart_kickoff_time_known`
+  与 `predictive_representation`（`PRESERVED_BY_COUNTERPART` /
+  `SUPPRESSED_NO_KNOWN_KICKOFF_RECORD`）——当守卫抑制了唯一带已知开赛的表示时
+  必须可见，绝不静默。到达顺序钉死的事实：先到者存活（生产流水线固定 live 行
+  先于 XML 兜底候选）；对已跟踪记录的赛程证据补全走更新路径（守卫之前），
+  反向对的失配侧 `HOME_AWAY_ORIENTATION_CONFLICT` fail-closed，赛程证据因此
+  **绝不**引入重复预测捕获，也**绝不**归并既有反向对。
+
+---
+
 ## 五、本地报告与交付顺序
 
 ### 5.1 报告只存在于本机，绝不进入远程
