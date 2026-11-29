@@ -380,6 +380,8 @@ def _admit_market_candidates(
                 diagnostics["cross_source_duplicate_candidates_rejected"] += 1
                 if len(diagnostics["cross_source_duplicate_evidence"]) < 50:
                     evidence = classify_cross_source_candidate(m, duplicate_hit)
+                    candidate_known = is_kickoff_time_known(dict(m))
+                    counterpart_known = is_kickoff_time_known(dict(duplicate_hit))
                     diagnostics["cross_source_duplicate_evidence"].append({
                         "rejected_candidate_id": m.get("id"),
                         "counterpart_id": duplicate_hit.get("id"),
@@ -391,6 +393,11 @@ def _admit_market_candidates(
                         "numbers_agree": evidence.numbers_agree,
                         "orientation": evidence.orientation,
                         "blockers": list(evidence.blockers),
+                        "candidate_kickoff_time_known": candidate_known,
+                        "counterpart_kickoff_time_known": counterpart_known,
+                        "predictive_representation":
+                            "PRESERVED_BY_COUNTERPART" if counterpart_known
+                            else "SUPPRESSED_NO_KNOWN_KICKOFF_RECORD",
                         "note": "CROSS_SOURCE_DUPLICATE_CANDIDATE_NOT_ADMITTED",
                     })
                 continue
