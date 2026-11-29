@@ -410,17 +410,31 @@ def test_walk_forward_prior_counts_monotonic_per_league():
 
 def test_physical_event_key_is_orientation_and_spelling_sensitive():
     """物理键只对可证明的同一书写去重：顺序无关，但拼写变体不去重（不冒折认别名）。"""
-    a = physical_event_key({"kickoff_at": "2026-01-05T15:00:00+08:00",
-                            "home_team": "球队甲", "away_team": "球队乙"})
-    b = physical_event_key({"kickoff_at": "2026-01-05T15:00:00+08:00",
-                            "home_team": "球队乙", "away_team": "球队甲"})
+    a = physical_event_key("2026-01-05T15:00:00+08:00", "球队甲", "球队乙")
+    b = physical_event_key("2026-01-05T15:00:00+08:00", "球队乙", "球队甲")
     assert a == b  # 主客互换 = 同一物理事件（键顺序无关）
-    c = physical_event_key({"kickoff_at": "2026-01-05T15:00:00+08:00",
-                            "home_team": "球队甲队", "away_team": "球队乙"})
+    c = physical_event_key("2026-01-05T15:00:00+08:00", "球队甲队", "球队乙")
     assert a != c  # 拼写变体不去重（别名等价必须由人工证据建立）
-    d = physical_event_key({"kickoff_at": "2026-01-06T15:00:00+08:00",
-                            "home_team": "球队甲", "away_team": "球队乙"})
+    d = physical_event_key("2026-01-06T15:00:00+08:00", "球队甲", "球队乙")
     assert a != d  # 不同开赛日 = 不同物理事件
+
+
+def test_physical_event_key_timezone_equivalence_beijing_date():
+    """PHYSICAL_EVENT_TIMEZONE_EQUIVALENCE：同一时刻的不同偏移写法 → 同一北京日。
+    绝不用裸字符串切片（UTC 串的 [:10] 会给出错误的分组日）。"""
+    # 同一时刻：2026-01-05T07:00Z == 2026-01-05T15:00+08 == 2026-01-05T02:00-05
+    a = physical_event_key("2026-01-05T07:00:00+00:00", "球队甲", "球队乙")
+    b = physical_event_key("2026-01-05T15:00:00+08:00", "球队甲", "球队乙")
+    c = physical_event_key("2026-01-05T02:00:00-05:00", "球队甲", "球队乙")
+    assert a == b == c
+    # 北京日 = UTC 日 +1 的跨零点实例：UTC 串切片会给出 01-04，北京日是 01-05
+    midnight_utc = "2026-01-04T16:30:00+00:00"   # 北京 2026-01-05 00:30
+    key = physical_event_key(midnight_utc, "球队甲", "球队乙")
+    assert key[0] == "2026-01-05"
+    assert key != physical_event_key("2026-01-04T15:00:00+08:00", "球队甲", "球队乙")  # 北京 01-04
+    # naive 字符串拒绝（无时区不可归一）
+    with pytest.raises(TemporalIntegrityError):
+        physical_event_key("2026-01-05T15:00:00", "球队甲", "球队乙")
 
 
 def test_shadow_version_namespace_is_isolated():

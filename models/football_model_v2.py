@@ -27,11 +27,15 @@ Dixon-Coles 修正重推胜平负。不引入外部依赖、不拟合自由参�
    等价时刻不同偏移同样不算）；赛果恰好在预测截点结算的不进入先验。
 3. **可辩护时序**：每条被评分预测必须 ``prediction_generated_at < kickoff_at``；
    每条贡献者必须 ``settled_at > kickoff_at``（结算晚于开赛）。
-4. **贡献者完整性**：一个物理赛事（开赛北京日 + 双方队名，顺序无关）至多贡献
-   一次；目标行自身的物理事件（含其重复 Canonical 孪生）绝不进入自己的先验；
-   最终比分只来自评估行自身携带的不可变 ``final_score`` 字段——绝不接受
-   调用方注入的总进球映射；同物理事件比分冲突时全部拒绝贡献（不任选其一）；
-   缺有效比分的行不贡献（但仍可被评分）。
+4. **贡献者完整性**（研究走查与前瞻捕获共用 ``validate_contributor_row``
+   同一契约）：贡献者满足完整时序链
+   ``historical_prediction_at < historical_kickoff_at < historical_settled_at
+   < target_prediction_cutoff``；一个物理赛事（开赛**北京日**（由 aware 时间戳
+   换算，绝不用字符串切片）+ 双方队名，顺序无关）至多贡献一次；目标行自身的
+   物理事件（含其重复 Canonical 孪生）绝不进入自己的先验；最终比分只来自
+   评估行自身携带的不可变 ``final_score`` 字段——绝不接受调用方注入的总进球
+   映射；去重/冲突**按目标截点可得证据评估**：更晚才出现的冲突记录**绝不**
+   回溯压制更早目标已作出的合法贡献；缺有效比分的行不贡献（但仍可被评分）。
 5. **数值输入完整性**：λ 必须为有限正数（NaN/inf/≤0/非数值一律拒绝而非静默
    截断）；先验总量与缩放因子必须有限；输出概率必须 0≤p≤1 且和为 1。
 6. **单侧 λ 上限的等比保持局限（显式文档化）**：缩放后单侧 λ 触到 [0.05, 6.0]
@@ -49,12 +53,17 @@ Dixon-Coles 修正重推胜平负。不引入外部依赖、不拟合自由参�
 from __future__ import annotations
 
 import bisect
+import hashlib
+import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
 from models.poisson_model import score_matrix, win_draw_loss
 import config
+
+#: 北京时区（本模块本地定义，避免 models → utils 新增依赖边）
+BEIJING_TZ = timezone(timedelta(hours=8))
 
 #: 影子候选显式版本号（与生产版本命名空间隔离）
 MODEL_VERSION = "football-v2-league-env-shadow"
@@ -147,18 +156,167 @@ def _integer_total_goals(home, away) -> float | None:
     return h + a
 
 
-def physical_event_key(row: dict) -> tuple:
+def physical_event_key(kickoff_at, home_team, away_team) -> tuple:
     """
     物理赛事身份键（用于先验贡献去重）：开赛**北京日** + 双方队名（顺序无关）。
+
+    ``kickoff_at`` 为带时区 datetime 或可解析的 ISO 字符串：一律解析为 aware
+    后**换算到北京时区**再取自然日——绝不用裸字符串切片当权威日期换算
+    （不同偏移下 ``[:10]`` 会给出错误的分组日）。
 
     只用于「同一物理赛事不得重复贡献」这一窄目的；它**不是** Canonical 身份、
     不参与 ``same_event()``、不授权任何归并。队名拼写变体不会互相去重
     （只有可证明的同一书写才去重；别名等价必须由独立人工证据建立）。
     """
-    kickoff = row.get("kickoff_at")
-    date_part = str(kickoff)[:10] if kickoff else ""
-    teams = sorted([str(row.get("home_team") or ""), str(row.get("away_team") or "")])
-    return (date_part, tuple(teams))
+    kickoff_dt = kickoff_at if isinstance(kickoff_at, datetime) else None
+    if kickoff_dt is None:
+        kickoff_dt = parse_causal_datetime(kickoff_at, field="physical_event_key.kickoff_at")
+    beijing_date = kickoff_dt.astimezone(BEIJING_TZ).date().isoformat()
+    teams = sorted([str(home_team or ""), str(away_team or "")])
+    return (beijing_date, tuple(teams))
+
+
+def contributor_evidence_digest(contributor: dict) -> str:
+    """贡献者证据摘要（评估行 id + Canonical id + 比分 + 结算时间的规范 JSON）。"""
+    payload = json.dumps({
+        "match_id": str(contributor.get("match_id") or ""),
+        "evaluation_id": str(contributor.get("evaluation_id") or ""),
+        "total_goals": contributor.get("total_goals"),
+        "settled_at": str(contributor.get("settled_at") or ""),
+    }, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_contributor_row(row: dict) -> tuple[dict | None, str | None]:
+    """
+    共享贡献者校验契约（研究走查与前瞻捕获共用同一实现）。
+
+    时序硬约束（全部严格、UTC 归一）：
+
+        historical_prediction_at < historical_kickoff_at
+        historical_kickoff_at   < historical_settled_at
+        historical_settled_at   < target_prediction_cutoff   （由调用方执行）
+
+    返回 ``(贡献者记录, None)`` 或 ``(None, 排除原因)``；时间缺失/畸形/naive、
+    时序违反、比分非法、身份缺失一律拒绝（绝不编造或静默修正）。
+    贡献者记录携带 ``match_id`` / ``evaluation_id`` / ``total_goals`` /
+    ``settled_at``（原始串）/ ``settled_utc`` / ``physical_event_key``（北京日）。
+    """
+    mid = row.get("match_id")
+    if not isinstance(mid, str) or not mid.strip():
+        return None, "CONTRIBUTOR_IDENTITY_MISSING"
+    try:
+        prediction = parse_causal_datetime(row.get("prediction_generated_at"),
+                                           field="contributor.prediction_generated_at")
+        kickoff = parse_causal_datetime(row.get("kickoff_at"), field="contributor.kickoff_at")
+        settled = parse_causal_datetime(row.get("settled_at"), field="contributor.settled_at")
+    except TemporalIntegrityError as exc:
+        return None, str(exc).split(":")[0]
+    if not prediction < kickoff:
+        return None, "CONTRIBUTOR_POST_KICKOFF_PREDICTION"
+    if not kickoff < settled:
+        return None, "CONTRIBUTOR_CHRONOLOGY_VIOLATION"
+    total = _integer_total_goals(
+        (row.get("final_score") or {}).get("home"),
+        (row.get("final_score") or {}).get("away"),
+    )
+    if total is None:
+        return None, "CONTRIBUTOR_INVALID_SCORE"
+    home_team = row.get("home_team")
+    away_team = row.get("away_team")
+    if not home_team or not away_team:
+        return None, "CONTRIBUTOR_IDENTITY_MISSING"
+    try:
+        key = physical_event_key(kickoff, home_team, away_team)
+    except TemporalIntegrityError:
+        return None, "CONTRIBUTOR_IDENTITY_MISSING"
+    return {
+        "match_id": mid,
+        "evaluation_id": str(row.get("evaluation_id") or ""),
+        "league": str(row.get("league") or ""),
+        "settled_at": row.get("settled_at"),
+        "settled_utc": settled,
+        "total_goals": total,
+        "physical_event_key": key,
+    }, None
+
+
+def assemble_asof_contributors(
+    rows: Iterable[dict],
+    *,
+    prediction_cutoff_utc: datetime,
+    target_physical_key: tuple | None = None,
+    league: str | None = None,
+    sport_filter: str | None = "football",
+) -> tuple[list[dict], dict]:
+    """
+    在**单一预测截点**下装配因果贡献者（与走查的逐目标推进同一语义）。
+
+    - 只收 ``settled_utc < prediction_cutoff_utc`` 的行（截点后证据不可见）；
+    - 去重/冲突按截点时刻可得证据评估：同物理事件先到者贡献；总进球一致 →
+      只计一次；不一致 → 该键全部成员排除（冲突在截点前不存在就不影响）——
+      **绝不**因更晚才出现的冲突记录回溯压制更早的合法贡献；
+    - 目标自身物理事件（含孪生）绝不入池；联赛 / 运动过滤按参数。
+
+    返回 ``(贡献者列表, 诊断)``；贡献者按结算时间升序，携带
+    ``contributor_evidence_digest`` 可直接复用。
+    """
+    diag = {
+        "rows_scanned": 0,
+        "sport_or_league_filtered": 0,
+        "exclusion_reasons": {},
+        "settled_at_or_after_cutoff": 0,
+        "target_event_excluded": 0,
+        "duplicate_contributions_suppressed": 0,
+        "contributor_keys_conflicted": 0,
+        "contributor_rows_suppressed_by_conflict": 0,
+    }
+    eligible: list[dict] = []
+    for row in rows:
+        diag["rows_scanned"] += 1
+        if sport_filter is not None and str(row.get("sport") or "") != sport_filter:
+            diag["sport_or_league_filtered"] += 1
+            continue
+        if league is not None and str(row.get("league") or "") != str(league):
+            diag["sport_or_league_filtered"] += 1
+            continue
+        contributor, reason = validate_contributor_row(row)
+        if contributor is None:
+            diag["exclusion_reasons"][reason] = diag["exclusion_reasons"].get(reason, 0) + 1
+            continue
+        if not contributor["settled_utc"] < prediction_cutoff_utc:
+            diag["settled_at_or_after_cutoff"] += 1
+            continue
+        if target_physical_key is not None and contributor["physical_event_key"] == target_physical_key:
+            diag["target_event_excluded"] += 1
+            continue
+        eligible.append(contributor)
+
+    eligible.sort(key=lambda c: (c["settled_utc"], c["match_id"]))
+    contributors: list[dict] = []
+    by_key: dict[tuple, float] = {}
+    conflicted_keys: set[tuple] = set()
+    suppressed_by_conflict = 0
+    for contributor in eligible:
+        key = contributor["physical_event_key"]
+        if key in conflicted_keys:
+            suppressed_by_conflict += 1
+            continue
+        previous = by_key.get(key)
+        if previous is None:
+            by_key[key] = contributor["total_goals"]
+            entry = dict(contributor)
+            entry["contributor_evidence_digest"] = contributor_evidence_digest(contributor)
+            contributors.append(entry)
+        elif previous == contributor["total_goals"]:
+            diag["duplicate_contributions_suppressed"] += 1
+        else:
+            conflicted_keys.add(key)
+            contributors = [c for c in contributors if c["physical_event_key"] != key]
+            diag["contributor_keys_conflicted"] += 1
+            suppressed_by_conflict += 1
+    diag["contributor_rows_suppressed_by_conflict"] = suppressed_by_conflict
+    return contributors, diag
 
 
 def league_environment_prior(
@@ -208,13 +366,16 @@ def league_environment_prior(
         key = row.get("physical_event_key")
         if key is None:
             # 直接 API 调用方可能只携带 (league, total_goals, settled_at, match_id)：
-            # 有完整物理身份时按物理事件去重；无身份时退化为仅按 Canonical ID
-            # 去重（绝不产生退化碰撞键导致的伪冲突）。
-            kickoff = str(row.get("kickoff_at") or "")
+            # 有完整物理身份时按物理事件去重（北京日归一）；无身份或时间不可解析时
+            # 退化为仅按 Canonical ID 去重（绝不产生退化碰撞键导致的伪冲突）。
+            kickoff = row.get("kickoff_at")
             home = str(row.get("home_team") or "")
             away = str(row.get("away_team") or "")
-            key = ((str(kickoff)[:10], tuple(sorted((home, away))))
-                   if kickoff and home and away else ("__no_physical_identity__", mid))
+            try:
+                key = (physical_event_key(kickoff, home, away)
+                       if kickoff and home and away else ("__no_physical_identity__", mid))
+            except TemporalIntegrityError:
+                key = ("__no_physical_identity__", mid)
         previous = seen_keys.get(key)
         if previous is not None:
             if previous != float(total):
@@ -395,10 +556,10 @@ def prepare_walk_forward_rows(eval_rows: Iterable[dict]) -> tuple[list[dict], di
             prior_eligible += 1
         else:
             reasons["PRIOR_SCORE_UNAVAILABLE"] = reasons.get("PRIOR_SCORE_UNAVAILABLE", 0) + 1
-        key = physical_event_key({"kickoff_at": row.get("kickoff_at"),
-                                  "home_team": home_team, "away_team": away_team})
+        key = physical_event_key(kickoff, home_team, away_team)
         prepared.append({
             "match_id": mid,
+            "evaluation_id": str(row.get("evaluation_id") or ""),
             "league": str(league),
             "home_team": str(home_team),
             "away_team": str(away_team),
@@ -434,50 +595,59 @@ def walk_forward_v2(eval_rows: Sequence[dict]) -> tuple[list[dict], dict]:
 
     - 先验只来自 ``settled_at_utc < 当前行 prediction_generated_at_utc`` 的
       **真实全场比分**（行自身 ``final_score``；不接受调用方注入的总进球）；
+    - 贡献者满足完整时序链 ``prediction < kickoff < settled < 目标截点``
+      （目标行与贡献者共用 ``validate_contributor_row`` 同一契约）；
     - 当前行自身的物理事件（含重复 Canonical 孪生）绝不进入自己的先验；
-    - 同一物理赛事至多贡献一次；同一物理事件比分冲突时**全部拒绝贡献**
-      （显式计数，不任选一条）；
+    - 去重/冲突**按目标截点可得证据评估**（结算池按时间增量推进）：同物理
+      事件先到者贡献；总进球一致只计一次；不一致 → 从冲突被发现的时刻起该键
+      全部排除——**绝不**因更晚才出现的冲突记录回溯压制更早的合法贡献；
     - 输入顺序无关（内部按 (UTC 预测时刻, match_id) 确定性排序）；
     - ``league_environment_prior`` 内部再次强制因果边界（防御纵深）。
 
     返回 ``(逐行走查结果, diagnostics)``；``diagnostics`` 含
     ``exclusion_reasons`` / ``excluded_rows`` / ``scorable_rows`` /
-    ``prior_eligible_rows`` / ``contributor_score_conflicts`` /
-    ``contributor_events_suppressed`` / ``unique_canonical_rows`` /
+    ``prior_eligible_rows`` / ``contributor_keys_conflicted`` /
+    ``contributor_rows_suppressed_by_conflict`` /
+    ``duplicate_physical_contributions_suppressed`` / ``unique_canonical_rows`` /
     ``unique_physical_events``。
     """
     prepared, diagnostics = prepare_walk_forward_rows(eval_rows)
     ordered = sorted(prepared, key=lambda r: (r["prediction_generated_at_utc"], r["match_id"]))
 
-    # 预扫描：同一物理事件键携带不一致真实比分 → 全部键成员永不进入先验池
-    totals_by_key: dict[tuple, float] = {}
-    conflict_keys: set[tuple] = set()
-    for row in prepared:
-        if not row["prior_eligible"]:
-            continue
-        key = row["physical_event_key"]
-        previous = totals_by_key.get(key)
-        if previous is None:
-            totals_by_key[key] = row["total_goals"]
-        elif previous != row["total_goals"]:
-            conflict_keys.add(key)
-
-    # 结算池：(settled_dt, match_id, row)；按时间有序（同刻按 match_id 决勝）
+    # 结算池：(settled_dt, match_id, entry)；按时间增量推进（截点可得性语义）。
     settled_pool: list[tuple[datetime, str, dict]] = []
     available: list[dict] = []
-    pool_keys: set[tuple] = set()
+    pool_totals: dict[tuple, float] = {}
+    conflicted_keys: set[tuple] = set()
     results: list[dict] = []
-    contributor_conflicts = 0
-    duplicate_contributions_suppressed = 0
+    duplicate_suppressed = 0
+    conflicted_entries = 0
 
     for row in ordered:
         gen = row["prediction_generated_at_utc"]
         # 推进已结算池：settled_at < gen 严格（datetime 比较，UTC 归一）
         while settled_pool and settled_pool[0][0] < gen:
-            _, _, settled_row = settled_pool.pop(0)
-            available.append(settled_row)
-        # 目标自身物理事件（含其孪生）绝不进入自己的先验
-        history_for_target = [h for h in available if h["physical_event_key"] != row["physical_event_key"]]
+            _, _, entry = settled_pool.pop(0)
+            key = entry["physical_event_key"]
+            previous = pool_totals.get(key)
+            if previous is None:
+                pool_totals[key] = entry["total_goals"]
+                available.append(entry)
+            elif previous == entry["total_goals"]:
+                duplicate_suppressed += 1
+            else:
+                # 冲突在目标截点**之后**才被发现：只影响此后目标的先验，
+                # 不回溯压制更早目标已作出的合法贡献。
+                conflicted_keys.add(key)
+                removed = [h for h in available if h["physical_event_key"] == key]
+                available = [h for h in available if h["physical_event_key"] != key]
+                conflicted_entries += 1 + len(removed)
+        # 目标自身物理事件（含其孪生）与已冲突键绝不进入自己的先验
+        history_for_target = [
+            h for h in available
+            if h["physical_event_key"] != row["physical_event_key"]
+            and h["physical_event_key"] not in conflicted_keys
+        ]
         prior = league_environment_prior(history_for_target, row["league"], as_of=gen)
         v2 = predict_v2_probabilities(row["lambda_home"], row["lambda_away"],
                                       prior["smoothed_prior_total_goals"])
@@ -495,28 +665,28 @@ def walk_forward_v2(eval_rows: Sequence[dict]) -> tuple[list[dict], dict]:
             "ratio_preserved": v2["ratio_preserved"],
             "actual_outcome": row["actual_outcome"],
         })
-        # 当前行结算后可入池（真实比分；缺有效比分 / 冲突键 / 已有同键 → 不入）
+        # 当前行结算后可入池（真实比分；缺有效比分 → 不入；去重/冲突在推进时评估）
         if not row["prior_eligible"]:
             continue
-        key = row["physical_event_key"]
-        if key in conflict_keys:
-            contributor_conflicts += 1
-            continue
-        if key in pool_keys:
-            duplicate_contributions_suppressed += 1
-            continue
-        pool_keys.add(key)
-        entry = dict(row)
+        entry = {
+            "match_id": row["match_id"],
+            "evaluation_id": row.get("evaluation_id") or "",
+            "league": row["league"],
+            "physical_event_key": row["physical_event_key"],
+            "total_goals": row["total_goals"],
+            "settled_at": row["settled_at"],
+        }
         bisect.insort(settled_pool, (row["settled_at_utc"], row["match_id"], entry),
                       key=lambda item: (item[0], item[1]))
 
     unique_keys = {r["physical_event_key"] for r in prepared}
     diagnostics.update({
-        "contributor_score_conflicts": len(conflict_keys),
-        "contributor_rows_suppressed_by_conflict": contributor_conflicts,
-        "duplicate_physical_contributions_suppressed": duplicate_contributions_suppressed,
+        "contributor_keys_conflicted": len(conflicted_keys),
+        "contributor_rows_suppressed_by_conflict": conflicted_entries,
+        "duplicate_physical_contributions_suppressed": duplicate_suppressed,
         "unique_canonical_rows": len({r["match_id"] for r in prepared}),
         "unique_physical_events": len(unique_keys),
         "boundary_rule": "settled_at_utc < prediction_generated_at_utc (strict, UTC-normalized datetimes)",
+        "contributor_contract": "prediction < kickoff < settled < target cutoff (as-of evidence)",
     })
     return results, diagnostics
