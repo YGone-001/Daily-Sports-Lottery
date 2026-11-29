@@ -175,7 +175,10 @@ ALLOWED_PATHS = frozenset((
     # prospective football shadow capture and coverage guard regressions
     "tools/football_shadow_capture.py",
     "tests/test_football_shadow_capture.py",
-    "tests/test_prospective_coverage_guard.py"))
+    "tests/test_prospective_coverage_guard.py",
+    # resumable NBA historical pagination and recovery regressions
+    "tests/test_nba_history_resume.py",
+    "tests/test_phase7b_recovery.py"))
 
 
 @pytest.fixture(scope="session", autouse=True)
