@@ -504,65 +504,143 @@ def _build_query(seasons, start_date, end_date, per_page, postseason, season_typ
     return BALLDONTLIE_GAMES_URL + "?" + "&".join(parts)
 
 
-def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests: int, deadline: float) -> dict:
+def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests: int,
+                    deadline: float, resume: dict | None = None,
+                    no_auto_retry: bool = False) -> dict:
     """跟随 ``meta.next_cursor`` 直到明确结束；共享进程内频控；保留逐页证据。
+
+    ``resume``：经 ``verify_partition_checkpoint`` 验证的可续传检查点——从
+    ``next_cursor_remaining`` 继续，**绝不**重取已留存页（已完成采集进度不因
+    传输中断而丢弃）。``no_auto_retry=True`` 为显式无自动重试模式：HTTP 429
+    立即终止（保留 Retry-After）、传输失败立即终止（保留脱敏异常类别）、
+    每次物理尝试如实记账。
 
     返回逐页载荷（含规范 JSON 摘要与接收时刻）、首次出现页、冲突 ID、失败原因与请求数。
     ``complete`` 只在游标明确结束且无任何失败时为真。
     """
-    pages: list[dict] = []
-    raw_by_id: dict[str, dict] = {}
-    first_page: dict[str, int] = {}
-    conflicts: set[str] = set()
-    cursor, seen_cursors = None, set()
-    observed = duplicates = attempts = 0
+    resumed = resume is not None
+    if resumed:
+        pages: list[dict] = [dict(p) for p in resume.get("previous_pages") or []]
+        raw_by_id: dict[str, dict] = dict(resume["raw_by_id"])
+        first_page: dict[str, int] = dict(resume["first_page"])
+        conflicts: set[str] = set(resume.get("conflicting_game_ids") or [])
+        cursor = resume["next_cursor_remaining"]
+        seen_cursors: set[int] = set(resume.get("previous_next_cursors") or [])
+        duplicates = int(resume.get("duplicates_deduplicated") or 0)
+        observed = int(resume.get("observed_rows") or len(raw_by_id))
+        previous_request_count = int(resume.get("actual_previous_request_count") or 0)
+        if cursor is None:
+            # 已耗尽的检查点没有可续取的游标
+            return {"pages": pages, "raw_by_id": raw_by_id, "first_page": first_page,
+                    "conflicts": conflicts, "observed": observed,
+                    "duplicates": duplicates, "attempts": 0, "failure": None,
+                    "complete": True, "next_cursor_remaining": None,
+                    "received_at": None, "resumed_from_checkpoint": True,
+                    "previous_request_count": previous_request_count,
+                    "retry_after_seconds": None}
+    else:
+        pages = []
+        raw_by_id = {}
+        first_page = {}
+        conflicts = set()
+        cursor, seen_cursors = None, set()
+        observed = duplicates = 0
+        previous_request_count = 0
+    attempts = 0
     failure = None
     complete = False
     received_at: datetime | None = None
+    retry_after_preserved: float | None = None
 
     while not complete and failure is None:
         url = base_url + (f"&cursor={cursor}" if cursor is not None else "")
         response = None
-        for retry in range(3):
+        if no_auto_retry:
+            # 显式无自动重试：单次尝试；429 / 传输失败立即终止
             if not _ns._BDL_REQUEST_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 failure = "TIME_BUDGET_EXHAUSTED"
-                break
-            try:
-                current = time.monotonic()
-                ready = max(current, _ns._BDL_RETRY_NOT_BEFORE,
-                            (_ns._LAST_BDL_REQUEST_MONO + _ns.BDL_PACING_INTERVAL)
-                            if _ns._LAST_BDL_REQUEST_MONO is not None else current)
-                if attempts >= max_requests:
-                    failure = "REQUEST_BUDGET_EXHAUSTED"
-                    break
-                if ready >= deadline:
-                    failure = "TIME_BUDGET_EXHAUSTED"
-                    break
-                while time.monotonic() < ready:
-                    time.sleep(ready - time.monotonic())
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    failure = "TIME_BUDGET_EXHAUSTED"
-                    break
-                attempts += 1
-                _ns._LAST_BDL_REQUEST_MONO = time.monotonic()
+            else:
                 try:
-                    response = requests.get(url, headers={"Authorization": api_key},
-                                            timeout=min(timeout, remaining))
-                    received_at = datetime.now(BEIJING_TZ)
-                except Exception:
-                    failure = "REQUEST_FAILED"
+                    current = time.monotonic()
+                    ready = max(current, _ns._BDL_RETRY_NOT_BEFORE,
+                                (_ns._LAST_BDL_REQUEST_MONO + _ns.BDL_PACING_INTERVAL)
+                                if _ns._LAST_BDL_REQUEST_MONO is not None else current)
+                    if attempts >= max_requests:
+                        failure = "REQUEST_BUDGET_EXHAUSTED"
+                    elif ready >= deadline:
+                        failure = "TIME_BUDGET_EXHAUSTED"
+                    else:
+                        while time.monotonic() < ready:
+                            time.sleep(ready - time.monotonic())
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            failure = "TIME_BUDGET_EXHAUSTED"
+                        else:
+                            attempts += 1
+                            _ns._LAST_BDL_REQUEST_MONO = time.monotonic()
+                            try:
+                                response = requests.get(
+                                    url, headers={"Authorization": api_key},
+                                    timeout=min(timeout, remaining))
+                                received_at = datetime.now(BEIJING_TZ)
+                            except requests.exceptions.ConnectTimeout:
+                                failure = "CONNECT_TIMEOUT"
+                            except requests.exceptions.ReadTimeout:
+                                failure = "READ_TIMEOUT"
+                            except requests.exceptions.SSLError:
+                                failure = "TLS_ERROR"
+                            except requests.exceptions.ConnectionError:
+                                failure = "CONNECTION_ERROR"
+                            except Exception:
+                                failure = "REQUEST_FAILED"
+                            if response is not None and response.status_code == 429:
+                                retry_after_preserved = _ns._retry_after_seconds(
+                                    getattr(response, "headers", {}).get("Retry-After"),
+                                    received_at)
+                                failure = "HTTP_429_RATE_LIMITED"
+                finally:
+                    _ns._BDL_REQUEST_LOCK.release()
+        else:
+            for retry in range(3):
+                if not _ns._BDL_REQUEST_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                    failure = "TIME_BUDGET_EXHAUSTED"
                     break
-                if response.status_code == 429:
-                    delay = max(min(2 ** retry, 60), _ns._retry_after_seconds(
-                        getattr(response, "headers", {}).get("Retry-After"), received_at))
-                    _ns._BDL_RETRY_NOT_BEFORE = time.monotonic() + delay
-            finally:
-                _ns._BDL_REQUEST_LOCK.release()
-            if response.status_code != 429:
-                break
-            if retry == 2:
-                failure = "HTTP_429_RATE_LIMITED"
+                try:
+                    current = time.monotonic()
+                    ready = max(current, _ns._BDL_RETRY_NOT_BEFORE,
+                                (_ns._LAST_BDL_REQUEST_MONO + _ns.BDL_PACING_INTERVAL)
+                                if _ns._LAST_BDL_REQUEST_MONO is not None else current)
+                    if attempts >= max_requests:
+                        failure = "REQUEST_BUDGET_EXHAUSTED"
+                        break
+                    if ready >= deadline:
+                        failure = "TIME_BUDGET_EXHAUSTED"
+                        break
+                    while time.monotonic() < ready:
+                        time.sleep(ready - time.monotonic())
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        failure = "TIME_BUDGET_EXHAUSTED"
+                        break
+                    attempts += 1
+                    _ns._LAST_BDL_REQUEST_MONO = time.monotonic()
+                    try:
+                        response = requests.get(url, headers={"Authorization": api_key},
+                                                timeout=min(timeout, remaining))
+                        received_at = datetime.now(BEIJING_TZ)
+                    except Exception:
+                        failure = "REQUEST_FAILED"
+                        break
+                    if response.status_code == 429:
+                        delay = max(min(2 ** retry, 60), _ns._retry_after_seconds(
+                            getattr(response, "headers", {}).get("Retry-After"), received_at))
+                        _ns._BDL_RETRY_NOT_BEFORE = time.monotonic() + delay
+                finally:
+                    _ns._BDL_REQUEST_LOCK.release()
+                if response.status_code != 429:
+                    break
+                if retry == 2:
+                    failure = "HTTP_429_RATE_LIMITED"
         if failure:
             break
         if response.status_code != 200:
@@ -636,11 +714,115 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
         "complete": complete and failure is None,
         "next_cursor_remaining": cursor,
         "received_at": received_at,
+        "resumed_from_checkpoint": resumed,
+        "previous_request_count": previous_request_count,
+        "retry_after_seconds": retry_after_preserved,
     }
 
 
 def _page_evidence(pages: list[dict]) -> list[dict]:
     return [{k: v for k, v in p.items() if k != "payload"} for p in pages]
+
+
+def build_partition_checkpoint(partition_result: dict, *, plan: dict,
+                               partition: dict) -> dict:
+    """
+    从一次分区获取结果构建**可验证的续传检查点**（D.1）。
+
+    绑定 provider / 赛季窗口 / season 过滤 / 分区身份 / base_query / 页大小 /
+    原计划摘要 / 逐页载荷摘要 / 请求游标链 / 下一游标 / 唯一比赛 id / 冲突 id /
+    实际请求次数。裸游标不构成检查点——校验方需要逐页载荷与摘要链。
+    """
+    pages = partition_result.get("pages") or []
+    return {
+        "checkpoint_kind": "BDL_PAGINATION_RESUME_CHECKPOINT",
+        "provider": PROVIDER_BALLDONTLIE_NBA_GAMES,
+        "provider_id": PROVIDER,
+        "season": plan.get("season"),
+        "historical_cutoff": plan.get("historical_cutoff"),
+        "season_filters": {"season_type": partition.get("season_type"),
+                           "seasons": [plan.get("season")]},
+        "partition_id": partition_result.get("partition_id") or partition.get("partition_id"),
+        "base_query": partition.get("url"),
+        "page_size": plan.get("per_page"),
+        "original_plan_sha256": plan.get("plan_sha256"),
+        "previous_page_digests": [p.get("payload_sha256") for p in pages],
+        "previous_pages": pages,
+        "previous_request_cursors": [p.get("request_cursor") for p in pages],
+        "previous_next_cursors": [p.get("next_cursor") for p in pages],
+        "last_successful_page": (pages[-1]["page_index"] if pages else None),
+        "next_cursor_remaining": partition_result.get("next_cursor_remaining"),
+        "raw_by_id": partition_result.get("raw_by_id") or {},
+        "first_page": partition_result.get("first_page") or {},
+        "unique_provider_game_ids": sorted((partition_result.get("raw_by_id") or {}).keys()),
+        "existing_conflict_ids": sorted(partition_result.get("conflicting_game_ids") or []),
+        "duplicates_deduplicated": partition_result.get("duplicates_deduplicated") or 0,
+        "observed_rows": partition_result.get("observed") or 0,
+        "actual_previous_request_count": partition_result.get("attempts") or 0,
+    }
+
+
+def verify_partition_checkpoint(checkpoint: dict, *, plan: dict,
+                                partition: dict) -> tuple[bool, list[str]]:
+    """
+    校验续传检查点（D.1 拒绝清单）：查询过滤 / 历史窗口 / 游标链连续性 /
+    缺页 / 载荷摘要 / 冲突 id / 分区身份。全部通过才允许续传。
+    """
+    reasons: list[str] = []
+    if checkpoint.get("checkpoint_kind") != "BDL_PAGINATION_RESUME_CHECKPOINT":
+        reasons.append("UNSUPPORTED_CHECKPOINT_KIND")
+    if checkpoint.get("provider_id") != PROVIDER:
+        reasons.append("PROVIDER_MISMATCH")
+    if checkpoint.get("original_plan_sha256") != plan.get("plan_sha256"):
+        reasons.append("ORIGINAL_PLAN_SHA256_MISMATCH")
+    if checkpoint.get("season") != plan.get("season"):
+        reasons.append("HISTORICAL_WINDOW_MISMATCH")
+    if checkpoint.get("historical_cutoff") != plan.get("historical_cutoff"):
+        reasons.append("HISTORICAL_CUTOFF_MISMATCH")
+    if checkpoint.get("page_size") != plan.get("per_page"):
+        reasons.append("PAGE_SIZE_MISMATCH")
+    if checkpoint.get("partition_id") != partition.get("partition_id"):
+        reasons.append("PARTITION_IDENTITY_MISMATCH")
+    if checkpoint.get("base_query") != partition.get("url"):
+        reasons.append("BASE_QUERY_MISMATCH")
+    pages = checkpoint.get("previous_pages") or []
+    if not pages:
+        reasons.append("MISSING_PRIOR_PAGES")
+    # 游标链连续性：页 i 的请求游标 == 页 i-1 的下一游标（首页请求游标为空）
+    cursors_in = checkpoint.get("previous_request_cursors") or []
+    cursors_out = checkpoint.get("previous_next_cursors") or []
+    if pages:
+        if len(cursors_in) != len(pages) or len(cursors_out) != len(pages):
+            reasons.append("CURSOR_CHAIN_INCOMPLETE")
+        else:
+            if pages[0].get("request_cursor") is not None:
+                reasons.append("CURSOR_CHAIN_BROKEN_FIRST_PAGE")
+            for i in range(1, len(pages)):
+                if cursors_in[i] != cursors_out[i - 1]:
+                    reasons.append("CURSOR_CHAIN_BROKEN")
+                    break
+    # 逐页载荷摘要重算：留存页被改动即拒绝
+    for i, page in enumerate(pages):
+        payload = page.get("payload")
+        if payload is None:
+            reasons.append(f"MISSING_PAGE_PAYLOAD:{i}")
+            continue
+        if _content_digest(payload) != page.get("payload_sha256"):
+            reasons.append(f"PAGE_PAYLOAD_DIGEST_MISMATCH:{i}")
+    # 唯一比赛 id 必须覆盖全部留存页的 id；冲突 id 一票拒绝
+    raw_by_id = checkpoint.get("raw_by_id") or {}
+    payload_ids = set()
+    for page in pages:
+        for raw in (page.get("payload") or {}).get("data", []):
+            if isinstance(raw, dict) and _is_int(raw.get("id")):
+                payload_ids.add(str(raw["id"]))
+    if payload_ids and not set(raw_by_id.keys()) >= payload_ids:
+        reasons.append("UNIQUE_GAME_IDS_INCOMPLETE")
+    if checkpoint.get("existing_conflict_ids"):
+        reasons.append("CONFLICTING_DUPLICATE_GAME_RECORDS")
+    if checkpoint.get("last_successful_page") != len(pages) - 1:
+        reasons.append("LAST_PAGE_INCONSISTENT")
+    return (not reasons), reasons
 
 
 def fetch_historical_games(
@@ -867,13 +1049,19 @@ def fetch_history_window(
     allow_network: bool = False,
     api_key: str | None = None,
     timeout: float = 5.0,
+    resume: dict | None = None,
+    no_auto_retry: bool = False,
 ) -> dict:
     """按已批准的规划逐分区获取（默认拒绝网络）；请求与耗时预算在分区间共享。
 
+    ``resume``：经校验的分区续传检查点——**绝不**重取已留存页；
+    ``no_auto_retry=True``：显式无自动重试模式（429 / 传输失败即终止，
+    保留 Retry-After 与脱敏异常类别）。校验失败的检查点一律拒绝续传。
     任一分区失败后不再发起后续分区请求；失败分区绝不标记为完整。
     """
     base = {"plan_sha256": plan.get("plan_sha256"), "partitions": [], "network_requests_made": 0,
-            "rate_limit_scope": "PROCESS_LOCAL", "global_account_limit_guaranteed": False}
+            "rate_limit_scope": "PROCESS_LOCAL", "global_account_limit_guaranteed": False,
+            "resumed_from_checkpoint": False, "no_auto_retry": bool(no_auto_retry)}
     effective_key = api_key or os.environ.get(ENV_BDL_API_KEY)
     if not allow_network:
         return dict(base, status=STATUS_DISABLED_AUTH, errors=["PROVIDER_AUTOMATED_USE_UNAUTHORIZED"])
@@ -884,7 +1072,15 @@ def fetch_history_window(
     remaining = int(plan["max_requests"])
     results: list[dict] = []
     halted = None
+    resumed_any = False
     for part in plan["partitions"]:
+        partition_resume = None
+        if resume is not None and resume.get("partition_id") == part.get("partition_id"):
+            ok_resume, reasons = verify_partition_checkpoint(resume, plan=plan, partition=part)
+            if not ok_resume:
+                return dict(base, status=STATUS_UNAVAILABLE,
+                            errors=["CHECKPOINT_REJECTED"] + [f"CHECKPOINT:{r}" for r in reasons])
+            partition_resume = resume
         if halted is not None:
             results.append({"partition_id": part["partition_id"], "season_type": part["season_type"],
                             "complete": False, "failure": "NOT_ATTEMPTED_AFTER_" + halted, "attempts": 0,
@@ -897,8 +1093,10 @@ def fetch_history_window(
                             "conflicting_game_ids": [], "next_cursor_remaining": None})
             continue
         run = _paginate_games(part["url"], api_key=effective_key, timeout=timeout,
-                              max_requests=remaining, deadline=deadline)
+                              max_requests=remaining, deadline=deadline,
+                              resume=partition_resume, no_auto_retry=no_auto_retry)
         remaining -= run["attempts"]
+        resumed_any = resumed_any or bool(run.get("resumed_from_checkpoint"))
         results.append({
             "partition_id": part["partition_id"],
             "season_type": part["season_type"],
@@ -910,13 +1108,17 @@ def fetch_history_window(
             "duplicates_deduplicated": run["duplicates"],
             "conflicting_game_ids": sorted(run["conflicts"]),
             "next_cursor_remaining": run["next_cursor_remaining"],
+            "resumed_from_checkpoint": run.get("resumed_from_checkpoint", False),
+            "previous_request_count": run.get("previous_request_count", 0),
+            "retry_after_seconds": run.get("retry_after_seconds"),
         })
         if not run["complete"]:
             halted = run["failure"] or "PAGINATION_INCOMPLETE"
     total = sum(r["attempts"] for r in results)
     ok = all(r["complete"] for r in results) and len(results) == len(plan["partitions"])
     return dict(base, status=STATUS_OK if ok else STATUS_UNAVAILABLE, partitions=results,
-                network_requests_made=total, errors=[r["failure"] for r in results if r["failure"]])
+                network_requests_made=total, errors=[r["failure"] for r in results if r["failure"]],
+                resumed_from_checkpoint=resumed_any)
 
 
 def _material(game: dict) -> dict:
