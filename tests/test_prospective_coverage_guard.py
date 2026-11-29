@@ -200,3 +200,49 @@ def test_schedule_evidence_later_on_ambiguous_pair_fails_closed_one_sided():
     assert xml_twin["jczq_no"] == "6401"
     assert xml_twin["home"] == "华盛顿奇才" and xml_twin["away"] == "奥兰多魔术"
     assert live["odds"]["home_win"] == 1.65
+
+
+# ---------------------------------------------------------------------------
+# 4. 跨刷新情形（Phase 7-A §5）：刷新 1 只到 XML（开赛未知）→ 存活；
+#    刷新 2 对应 live（开赛已知）到达 → 守卫拒绝 → 可预测机会被抑制。
+#    同刷新固定顺序不可达 ≠ 跨刷新不可达——必须在隔离中复现并度量。
+# ---------------------------------------------------------------------------
+
+def test_cross_refresh_xml_first_suppresses_predictive_opportunity():
+    # 刷新 1：XML 兜底候选（可用盘口、开赛未知）被独立准入
+    refresh1_incoming = [xml_row()]
+    admitted_1, rejected_1 = scraper._admit_market_candidates(refresh1_incoming, [])
+    assert len(admitted_1) == 1 and rejected_1 == 0
+    existing_after_refresh1 = admitted_1
+    assert existing_after_refresh1[0]["kickoff_time_known"] is False
+
+    # 刷新 2：对应 live 行（开赛已知）作为新候选到达 → 守卫拒绝（先到者存活）
+    refresh2_incoming = [live_row()]
+    diagnostics = {}
+    admitted_2, rejected_2 = scraper._admit_market_candidates(
+        refresh2_incoming, existing_after_refresh1, diagnostics=diagnostics)
+    assert admitted_2 == [] and rejected_2 == 1
+    evidence = diagnostics["cross_source_duplicate_evidence"][0]
+    # 抑制的可预测机会被显式度量并可见（绝不静默）
+    assert evidence["rejected_candidate_id"] == live_row()["id"]
+    assert evidence["candidate_kickoff_time_known"] is True
+    assert evidence["counterpart_kickoff_time_known"] is False
+    assert evidence["predictive_representation"] == "SUPPRESSED_NO_KNOWN_KICKOFF_RECORD"
+
+    # 存量记录原样保留：不归并、不转移快照、不交换方向价格；保守拒绝保持
+    tracked = existing_after_refresh1[0]
+    assert tracked["kickoff_time_known"] is False
+    assert tracked["odds"]["home_win"] == 1.7 and tracked["odds"]["away_win"] == 1.7
+    assert tracked["home"] == "华盛顿奇才" and tracked["away"] == "奥兰多魔术"
+
+
+def test_cross_refresh_live_first_preserves_predictive_opportunity():
+    """对照（生产正常顺序）：live 先于 XML 准入 → 可预测表示保留。"""
+    admitted_1, _ = scraper._admit_market_candidates([live_row()], [])
+    assert admitted_1[0]["kickoff_time_known"] is True
+    diagnostics = {}
+    admitted_2, rejected_2 = scraper._admit_market_candidates(
+        [xml_row()], admitted_1, diagnostics=diagnostics)
+    assert admitted_2 == [] and rejected_2 == 1
+    evidence = diagnostics["cross_source_duplicate_evidence"][0]
+    assert evidence["predictive_representation"] == "PRESERVED_BY_COUNTERPART"
