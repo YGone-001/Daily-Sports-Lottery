@@ -890,12 +890,37 @@ def _parse_wanchang(html: str) -> list[dict]:
         if not home or not away:
             continue
 
-        # 全场比分: '6-0' 或 '-' / 'vs'
+        # 全场比分（显式全场语义，绝不取整行首个“形似比分”的数字——同一行内
+        # 还有半场比分与让球线等无关数值）：
+        # 主布局为 pk 列结构：<div class="pk"><a>{主队全场进球}</a>
+        # <a>{让球线文本，如 受球半/一球/平手/-}</a><a>{客队全场进球}</a></div>。
+        # 旧实现剥离标签后要求 cells[5] 恰为 'h-a'——只有让球线恰为 '-' 时
+        # 偶然成立，其余线（受球半/一球/平手…）全部误判为无比分（真实数据
+        # 25/25 目标行因此丢失全场比分，见 Phase 7-B 留存证据重放）。
+        # 半场比分固定在 cells[7]，与全场分开保存。
         score = None
-        if re.match(r"^\d+\s*-\s*\d+$", cells[5].strip()):
+        pk_match = re.search(r'<div class="pk">(.*?)</div>', tds[5], re.S)
+        if pk_match:
+            anchor_texts = [
+                a.strip()
+                for a in re.findall(r"<a[^>]*>([^<]*)</a>", pk_match.group(1))
+            ]
+            numeric = [t for t in anchor_texts if re.fullmatch(r"\d+", t)]
+            # 歧义拒绝：锚点结构必须恰为 [主队进球, 让球线, 客队进球]
+            #（出现 >2 个数字锚点、或首/尾锚点非数字时不得猜测）
+            if (
+                len(anchor_texts) >= 2
+                and len(numeric) == 2
+                and anchor_texts[0] == numeric[0]
+                and anchor_texts[-1] == numeric[-1]
+            ):
+                score = {"ft": [int(numeric[0]), int(numeric[1])]}
+        elif re.match(r"^\d+\s*-\s*\d+$", cells[5].strip()):
+            # 兼容旧直排比分布局（既有支持保留）
             nums = [int(x) for x in re.split(r"\s*-\s*", cells[5].strip())]
             score = {"ft": nums}
-            # 半场比分（可选）
+        if score is not None:
+            # 半场比分（可选，cells[7]，两种布局同位）
             if len(cells) > 7 and re.match(r"^\d+\s*-\s*\d+$", cells[7].strip()):
                 ht = [int(x) for x in re.split(r"\s*-\s*", cells[7].strip())]
                 score["ht"] = ht
