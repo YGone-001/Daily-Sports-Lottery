@@ -80,7 +80,7 @@ def _assert_safe(path: Path, data_dir: Path) -> None:
         raise SystemExit("refusing to overwrite the credential file")
     # 硬链接别名：同 inode 的既有受保护存储/凭据文件不得被覆写
     if path.exists():
-        for name in PROTECTED_STORE_NAMES:
+        for name in PROTECTED:
             candidate = data_dir / name
             if candidate.exists():
                 try:
@@ -323,11 +323,27 @@ def _preview(data_dir: Path, evidence_dir: Path, evidence_path: str | None,
 
     approved_targets: set[str] | None = None
     target_scope = "UNBOUND"
+    manifest_targets: set[str] | None = None
+    if manifest and manifest.get("approved_target_match_ids"):
+        manifest_targets = {str(x) for x in manifest["approved_target_match_ids"]}
+    explicit_targets: set[str] = set()
+    outside_manifest: list[str] = []
     if match_ids:
-        approved_targets = {str(x).strip() for x in match_ids if str(x).strip()}
+        explicit_targets = {str(x).strip() for x in match_ids if str(x).strip()}
         target_scope = "BOUND_EXPLICIT"
-    elif manifest and manifest.get("approved_target_match_ids"):
-        approved_targets = {str(x) for x in manifest["approved_target_match_ids"]}
+        if manifest_targets is not None:
+            # 显式清单不得扩大 manifest 范围：只允许交集，越界 id 显式记录
+            outside_manifest = sorted(explicit_targets - manifest_targets)
+            approved_targets = explicit_targets & manifest_targets
+            target_scope = "BOUND_EXPLICIT_WITHIN_MANIFEST"
+            if not approved_targets:
+                return {"status": "BLOCKED",
+                        "reason": "EXPLICIT_TARGETS_OUTSIDE_MANIFEST_SCOPE",
+                        "outside_manifest": outside_manifest, "preview": None}
+        else:
+            approved_targets = explicit_targets
+    elif manifest_targets is not None:
+        approved_targets = manifest_targets
         target_scope = "BOUND_MANIFEST"
 
     consumed: list[dict] = []
@@ -372,6 +388,21 @@ def _preview(data_dir: Path, evidence_dir: Path, evidence_path: str | None,
                             target_match_ids=approved_targets,
                             consumed_evidence=consumed)
     preview["target_scope"] = target_scope
+    # 证据级分层：执行级预览要求 manifest 绑定 + 全部已消费证据文件经登记
+    # 摘要核验。未登记/未核验/未绑定 → 一律 RESEARCH_ONLY（研究用途），
+    # 绝不静默升格为可执行候选。
+    all_verified = bool(consumed) and all(
+        c.get("verified_against_manifest") is True for c in consumed)
+    preview["preview_grade"] = ("EXECUTION_GRADE"
+                                if all_verified and target_scope != "UNBOUND"
+                                else "RESEARCH_ONLY")
+    preview["execution_eligible"] = preview["preview_grade"] == "EXECUTION_GRADE"
+    if outside_manifest:
+        preview["explicit_targets_outside_manifest"] = outside_manifest
+    unverified = [c["path"] for c in consumed
+                  if c.get("verified_against_manifest") is not True]
+    if unverified:
+        preview["unverified_evidence_paths"] = unverified
     _write_json(evidence_dir / "preview.json", preview, data_dir)
     _write_json(evidence_dir / "preview-status.json", {
         "status": preview["status"],
@@ -379,6 +410,8 @@ def _preview(data_dir: Path, evidence_dir: Path, evidence_path: str | None,
         "target_count": preview.get("target_count"),
         "target_match_ids": preview.get("target_match_ids"),
         "target_scope": target_scope,
+        "preview_grade": preview["preview_grade"],
+        "execution_eligible": preview["execution_eligible"],
         "write_scope": preview.get("preview", {}).get("write_scope"),
         "network_requests": 0,
         "canonical_reconciliation": False,
