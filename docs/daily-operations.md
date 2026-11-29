@@ -218,3 +218,41 @@ reports/result-evidence/
 - **评估**：3 场结算不等于 3 次正确预测；小样本不用于声明模型优越性。
 - **授权**：`--allow-network`、`--execute`、`DSL_RUNTIME_WRITES_ENABLED=true`
   都是软件门，不替代操作者批准。
+
+## 5. 持续前瞻足球评估循环（Phase 7-B 起的日常流程）
+
+> 无人值守调度器**不建**；以下每一步都是操作者手工执行的显式操作，
+> 各自需要其授权范围（见 §4 授权边界）。原始研究起点
+> `2026-11-29T19:58:02.642530+08:00`（20 场首批队列）永久保留。
+
+1. **重估市场新鲜度**：读取 `/api/status`（只读端点）与 `.refresh_state.json`。
+2. **必要时刷新**：`DSL_RUNTIME_WRITES_ENABLED=true python -m utils.scraper`
+   （一次执行；刷新后复基线 generation 与七库摘要）。
+3. **核验新合格未来 V1 快照**：重跑
+   `reports/phase7a/prospective-football/select-eligible-fixtures.py`（只读）。
+4. **捕获新 V2 影子**：`tools.football_shadow_capture capture --enable`
+   （显式 `--match-id` 绑定批准目标集；上限按批准；输出目录沿用
+   `reports/phase7a/prospective-football/shadows/` 或新批次目录）。
+5. **保留既有不可变队列**：已捕获工件绝不覆盖/重生成（工具本身强制
+   `ALREADY_CAPTURED` / `SHADOW_ARTIFACT_IMMUTABLE`）。
+6. **评估已落定队列**：`tools.football_shadow_capture evaluate --enable`
+   （对既有 shadows 目录运行；幂等；PENDING 保持 PENDING）。
+7. **报告累计研究覆盖**：真实影子数 / 配对评估数 / PENDING 数 /
+   唯一物理赛事数 / 联赛数 / 两类时序分类计数 / 前瞻观测周期。
+
+边界：批次目标必须显式有界；跨批次不得产生重复物理事件证据（捕获前
+身份歧义检查按 Canonical 北京比赛日 + 两队拒绝孪生）；时序分类冻结
+（`SAME_CYCLE` 优先，`SAME_EVIDENCE_CUTOFF_COMPUTED_LATER` 如实分层）；
+前瞻证据不计入任何回放/历史研究队列。
+
+## 6. NBA 赛程证据与历史赛果的口径区分（Phase 7-B 更正）
+
+- **历史赛果证据 ≠ 未来赛程覆盖**：对已结算历史比赛（如
+  `500j-2026-11-16-7314`）取得的双源证据只用于确认历史结果，
+  **不得**计为"未来赛程补全覆盖"。
+- 未来赛程工作必须：选真实未来 NBA 赛事 → 既有赛程 provider 工作流 →
+  核验 provider game id / 未来开赛 / 主客队 id / 观测新鲜度 →
+  拒绝跨源身份歧义；只读采集与生产 `apply_nba_schedule_time_enrichment`
+  写入是**两种不同授权**。
+- 不得通过对两个歧义 Canonical 表示同时补全赛程制造重复预测机会；
+  Canonical 归并保持 NO-GO。
