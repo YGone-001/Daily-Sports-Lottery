@@ -182,8 +182,27 @@ curl.exe http://127.0.0.1:5000/api/status
 - 主客反向只报 `ORIENTATION_CONFLICT`，不自动交换；同一队对多条 Canonical 记录
   报 `AMBIGUOUS_CANONICAL_MATCH`；重复/冲突源比分拒绝。
 - 预览只输出候选、拒绝原因、`settlement_id` / `evaluation_id`、generation、
-  七库摘要与 `preview_sha256`。**本入口不执行写入**；后续结算必须另行授权并复用
-  既有生命周期/结算/评估机制。
+  七库摘要与 `preview_sha256`。`select` / `acquire` / `preview` / `run` **不执行写入**。
+- 受控历史结算执行（需独立操作授权、`DSL_RUNTIME_WRITES_ENABLED=true`、七库快照处于一致态，且预览必须为 `EXECUTION_GRADE` / `execution_eligible=true`；若现存预览为 `RESEARCH_ONLY` 如既有 `preview-corrected.json`，会被拒绝且须先离线重放生成 `EXECUTION_GRADE` 预览）：
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.football_result_workflow execute `
+  --data-dir data `
+  --evidence-dir reports\historical-football-replay\evidence `
+  --preview reports\historical-football-replay\evidence\preview.json `
+  --expected-preview-sha256 <PREVIEW_SHA256> `
+  --target-manifest reports\phase7a\football-history\evidence\manifest.json `
+  --expected-target-manifest-sha256 <TARGET_MANIFEST_SHA256> `
+  --replay-manifest reports\historical-football-replay\evidence\manifest.json `
+  --expected-replay-manifest-sha256 <REPLAY_MANIFEST_SHA256> `
+  --expected-generation <GEN> `
+  --expected-store-hashes reports\...\final-digests.json `
+  --confirm-production-write `
+  --receipt reports\historical-football-exec-receipt.json `
+  --backup-dir reports\historical-football-backups
+```
+
+- `execute` 严格只改写 `daily_matches.json`、`settlements.json`、`evaluation_rows.json` 三库，其余四个受保护存储保持字节不变；不伪造 `RefreshLease` 完成标记，写入后回执诚实标记 `STALE_EXPECTED_TARGETED_MUTATION`，等待后续正常刷新重建一致性快照；若提交中途异常则保留三库原始 `.bak` 备份并返回退出码 `5`（`PARTIAL_WRITE`），绝不静默回滚。
 
 ## 3. 证据与缓存
 
@@ -210,7 +229,9 @@ reports/result-evidence/
 
 - **足球**：`wanchang` 是足球完场源；支持 `e=YYYY-MM-DD` 日期参数，但历史抓取需单独授权。
   缺失比分不补造；历史盘口方向仍为 `PARTIAL`。`tools.football_result_workflow`
-  只做选择、有界获取与只读预览，不执行结算写入。
+  的 `select` / `acquire` / `preview` / `run` 只做选择、有界获取与只读预览，不执行结算写入；
+  受控 `execute` 仅可在绑定既有清单、`EXECUTION_GRADE` 预览、预期摘要/代数及
+  `--confirm-production-write` 下更新三库（Canonical 比分、结算、评估行），且其余四库字节不变。
 - **非 NBA 篮球**：当前没有获准的竞赛兼容赛果源，保持 `SOURCE_NOT_AVAILABLE`；
   不得把 NBA 官方/BDL 工具用于 WNBA、德篮甲、欧篮联、西篮甲、巴西 LDB 等赛事。
 - **身份**：联赛编号、队名相似、同日时间接近都不是独立身份证据；不得自动归并

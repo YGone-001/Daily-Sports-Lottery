@@ -460,7 +460,8 @@ def _install(monkeypatch, responses):
     calls = []
     seq = list(responses)
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None):
+        assert allow_redirects is False
         calls.append(url)
         return seq.pop(0)
 

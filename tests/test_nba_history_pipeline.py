@@ -187,8 +187,10 @@ def _install_responses(monkeypatch, responses):
     calls = []
     seq = list(responses)
 
-    def fake_get(url, headers=None, timeout=None):
-        calls.append({"url": url, "headers": headers, "timeout": timeout})
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None):
+        assert allow_redirects is False
+        calls.append({"url": url, "headers": headers, "timeout": timeout,
+                      "allow_redirects": allow_redirects})
         return seq.pop(0)
 
     monkeypatch.setattr(nh.requests, "get", fake_get)

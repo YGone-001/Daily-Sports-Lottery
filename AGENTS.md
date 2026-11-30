@@ -1684,6 +1684,39 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
   续传证据追加式或独立存放。数据集完整性只能由游标耗尽 + 结构不变式
   （30 队 × 82 = 1230）证明，**不得**由"续传功能成功"冒充。
 
+### 4.49 受控历史足球结算执行与 NBA 分页重定向阻断
+
+- **历史足球受控执行门禁（`tools.football_result_workflow execute`）**：
+  - 必须显式绑定经校验的预览产物、预览 SHA-256、原始目标清单及其 SHA-256、
+    预期 `generation`、七库 SHA-256 清单与 `--confirm-production-write`，
+    并受既有写开关 `DSL_RUNTIME_WRITES_ENABLED` 约束。
+  - 仅接受 `preview_grade == EXECUTION_GRADE` 且 `execution_eligible == true` 的预览；
+    现存历史预览产物 `preview-corrected.json` 当前记录为 `RESEARCH_ONLY`
+    （`execution_eligible=false`），**不得**直接执行或就地篡改既有取证文件，
+    必须先基于既保留原始 HTML 离线重放生成可执行的 `EXECUTION_GRADE` 预览。
+  - 普通 `preview` 与 `run` 保持只读边界，**绝不**隐式执行生产结算；
+    命令行 `--match-id` 仅可用于受控清单子集核对，**不得**扩大既定清单范围。
+  - 写入前必须在跨进程刷新锁与 sidecar 锁内完成全量证据链与逐目标重校验
+    （代码版本、清单/重放/原始响应摘要、解析器版本、Canonical 身份、
+    物理赛事实体无竞争、快照摘要与严格赛前时间、终场比分与既有结算/评估无冲突）；
+    任一项失败必须**零写入拒绝**。
+  - 写范围严格限定三库（`daily_matches.json`、`settlements.json`、
+    `evaluation_rows.json`），其余四个受保护存储（`prediction_snapshots.json`、
+    `odds_snapshots.json`、`team_strength.json`、`calibrated.json`）必须**字节不变**；
+    全部目标均与既有落盘一致时返回 `ALREADY_IDENTICAL` 且不修改文件。
+  - 靶向历史执行**不是**一次完整生产刷新：**严禁**为迎合标记而调用
+    `RefreshLease.begin()` / `complete()`；三库定向写入导致旧刷新一致性标记失效时，
+    回执必须诚实报告 `STALE_EXPECTED_TARGETED_MUTATION` /
+    `EXPECTED_TARGETED_MUTATION_MARKER_STALE`，应由后续正常完整刷新重建一致性标记。
+  - 提交前须先对三库生成原始字节备份；若写入中途发生异常，必须中止并报告
+    `PARTIAL_WRITE`，保留原始备份与逐目标真实状态，**绝不**自动重试或静默回滚。
+- **NBA 历史分页传输安全（`utils/nba_history.py::_paginate_games`）**：
+  - 所有对外 `requests.get()` 调用必须显式传入 `allow_redirects=False`；
+    遇到任何 HTTP `3xx` 重定向响应必须立即阻断并按单次物理请求计入 `attempts`，
+    输出清理后的错误分类 `HTTP_<status>_REDIRECT_BLOCKED`，**绝不**自动跟踪跳转、
+    **绝不**隐式重试、**绝不**持久化响应 `Location` 目标，并完整保留既有断点游标
+    `next_cursor_remaining` 与已落盘数据集。
+
 ---
 
 ## 五、本地报告与交付顺序

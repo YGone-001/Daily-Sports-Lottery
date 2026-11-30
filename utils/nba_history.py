@@ -537,7 +537,7 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
                     "complete": True, "next_cursor_remaining": None,
                     "received_at": None, "resumed_from_checkpoint": True,
                     "previous_request_count": previous_request_count,
-                    "retry_after_seconds": None}
+                    "retry_after_seconds": None, "last_http_status": None}
     else:
         pages = []
         raw_by_id = {}
@@ -551,12 +551,13 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
     complete = False
     received_at: datetime | None = None
     retry_after_preserved: float | None = None
+    last_http_status: int | None = None
 
     while not complete and failure is None:
         url = base_url + (f"&cursor={cursor}" if cursor is not None else "")
         response = None
         if no_auto_retry:
-            # 显式无自动重试：单次尝试；429 / 传输失败立即终止
+            # 显式无自动重试：单次尝试；429 / 重定向 / 传输失败立即终止
             if not _ns._BDL_REQUEST_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 failure = "TIME_BUDGET_EXHAUSTED"
             else:
@@ -581,8 +582,12 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
                             try:
                                 response = requests.get(
                                     url, headers={"Authorization": api_key},
-                                    timeout=min(timeout, remaining))
+                                    timeout=min(timeout, remaining),
+                                    allow_redirects=False)
                                 received_at = datetime.now(BEIJING_TZ)
+                                last_http_status = int(response.status_code)
+                            except requests.exceptions.TooManyRedirects:
+                                failure = "HTTP_REDIRECT_BLOCKED"
                             except requests.exceptions.ConnectTimeout:
                                 failure = "CONNECT_TIMEOUT"
                             except requests.exceptions.ReadTimeout:
@@ -626,8 +631,13 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
                     _ns._LAST_BDL_REQUEST_MONO = time.monotonic()
                     try:
                         response = requests.get(url, headers={"Authorization": api_key},
-                                                timeout=min(timeout, remaining))
+                                                timeout=min(timeout, remaining),
+                                                allow_redirects=False)
                         received_at = datetime.now(BEIJING_TZ)
+                        last_http_status = int(response.status_code)
+                    except requests.exceptions.TooManyRedirects:
+                        failure = "HTTP_REDIRECT_BLOCKED"
+                        break
                     except Exception:
                         failure = "REQUEST_FAILED"
                         break
@@ -644,8 +654,12 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
         if failure:
             break
         if response.status_code != 200:
-            failure = {401: "HTTP_401_UNAUTHORIZED", 403: "HTTP_403_FORBIDDEN"}.get(
-                response.status_code, f"HTTP_{response.status_code}")
+            if 300 <= response.status_code < 400:
+                # 严禁跟随或重试重定向；不记录可能含凭据的 Location / 查询串
+                failure = f"HTTP_{response.status_code}_REDIRECT_BLOCKED"
+            else:
+                failure = {401: "HTTP_401_UNAUTHORIZED", 403: "HTTP_403_FORBIDDEN"}.get(
+                    response.status_code, f"HTTP_{response.status_code}")
             break
         try:
             payload = response.json()
@@ -717,6 +731,7 @@ def _paginate_games(base_url: str, *, api_key: str, timeout: float, max_requests
         "resumed_from_checkpoint": resumed,
         "previous_request_count": previous_request_count,
         "retry_after_seconds": retry_after_preserved,
+        "last_http_status": last_http_status,
     }
 
 
@@ -935,6 +950,7 @@ def fetch_historical_games(
         "next_cursor_remaining": run["next_cursor_remaining"],
         "pagination_complete": complete,
         "pagination_failure_reason": failure,
+        "last_http_status": run.get("last_http_status"),
         "network_requests_made": run["attempts"],
         "max_requests": max_requests,
         "max_elapsed_seconds": max_elapsed_seconds,
@@ -1111,6 +1127,7 @@ def fetch_history_window(
             "resumed_from_checkpoint": run.get("resumed_from_checkpoint", False),
             "previous_request_count": run.get("previous_request_count", 0),
             "retry_after_seconds": run.get("retry_after_seconds"),
+            "last_http_status": run.get("last_http_status"),
         })
         if not run["complete"]:
             halted = run["failure"] or "PAGINATION_INCOMPLETE"

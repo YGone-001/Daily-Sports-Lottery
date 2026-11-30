@@ -69,14 +69,19 @@ def deterministic(monkeypatch):
     monkeypatch.setattr(ns, "_BDL_RETRY_NOT_BEFORE", 0.0)
 
     def _install(responses):
-        def fake_get(url, headers=None, timeout=None):
+        call_records = []
+
+        def fake_get(url, headers=None, timeout=None, allow_redirects=None):
+            assert allow_redirects is False, "NBA history requests must pass allow_redirects=False"
             calls.append(url)
+            call_records.append({"url": url, "allow_redirects": allow_redirects})
             item = responses.pop(0) if responses else FakeResponse(
                 payload=_payload([], None))
             if isinstance(item, FakeResponse) and item._exc is not None:
                 raise item._exc
             return item
         monkeypatch.setattr(nh.requests, "get", fake_get)
+        return call_records
 
     def pacing_on():
         clock[0] = 1000.0
@@ -290,3 +295,158 @@ def test_dataset_certification_requires_complete_partitions(deterministic, monke
     assert cert.get("CURRENT_SEASON_WINDOW_COMPLETE") in ("UNRESOLVED", None) or \
         "PARTITION_INCOMPLETE" in json.dumps(cert.get("reasons") or [])
     assert any("PARTITION_INCOMPLETE" in str(r) for r in (cert.get("reasons") or []))
+
+
+@pytest.mark.parametrize("no_auto_retry", [True, False])
+def test_paginate_passes_allow_redirects_false_both_paths(deterministic, no_auto_retry):
+    """Both no-retry and bounded-retry paths must explicitly pass allow_redirects=False."""
+    deterministic["pacing_on"]()
+    records = deterministic["install"]([
+        FakeResponse(payload=_payload([_game(1)], 11)),
+        FakeResponse(payload=_payload([_game(2)], None)),
+    ])
+    part = PLAN["partitions"][0]
+    run = nh._paginate_games(
+        part["url"], api_key="k", timeout=5, max_requests=10,
+        deadline=deterministic["clock"][0] + 300, no_auto_retry=no_auto_retry,
+    )
+    assert run["complete"] is True
+    assert len(records) == 2
+    assert all(r["allow_redirects"] is False for r in records)
+    assert run["attempts"] == len(deterministic["calls"]) == 2
+
+
+@pytest.mark.parametrize("status_code", [301, 302])
+@pytest.mark.parametrize("no_auto_retry", [True, False])
+def test_redirect_301_302_blocked_single_attempt_and_sanitized(
+    deterministic, status_code, no_auto_retry
+):
+    """HTTP 301/302 is never followed or retried, preserves status, sanitizes Location,
+    and counts the physical request exactly once."""
+    deterministic["pacing_on"]()
+    secret_redirect = "https://evil.example.invalid/redirect?api_key=LEAKED_KEY_999"
+    records = deterministic["install"]([
+        FakeResponse(
+            status_code=status_code,
+            headers={"Location": secret_redirect},
+        ),
+        FakeResponse(payload=_payload([_game(99)], None)),
+    ])
+    part = PLAN["partitions"][0]
+    run = nh._paginate_games(
+        part["url"], api_key="SECRET_BDL_KEY", timeout=5, max_requests=10,
+        deadline=deterministic["clock"][0] + 300, no_auto_retry=no_auto_retry,
+    )
+    assert run["complete"] is False
+    assert run["last_http_status"] == status_code
+    assert run["failure"] == f"HTTP_{status_code}_REDIRECT_BLOCKED"
+    assert run["attempts"] == 1
+    assert len(deterministic["calls"]) == 1
+    assert len(records) == 1 and records[0]["allow_redirects"] is False
+    serialized = json.dumps({k: v for k, v in run.items() if k != "received_at"}, default=str)
+    assert "evil.example.invalid" not in serialized
+    assert "LEAKED_KEY_999" not in serialized
+    assert "SECRET_BDL_KEY" not in serialized
+
+
+def test_redirect_preserves_verified_checkpoint_and_next_cursor(deterministic, monkeypatch):
+    """Redirect failure during resume keeps verified checkpoint & next_cursor_remaining intact."""
+    deterministic["pacing_on"]()
+    deterministic["install"]([
+        FakeResponse(payload=_payload([_game(1), _game(2)], 11)),
+        FakeResponse(payload=_payload([_game(3), _game(4)], 22)),
+        FakeResponse(status_code=0, exc=__import__("requests").exceptions.ConnectionError("net")),
+    ])
+    part = PLAN["partitions"][0]
+    run1 = nh._paginate_games(
+        part["url"], api_key="k", timeout=5, max_requests=10,
+        deadline=deterministic["clock"][0] + 300, no_auto_retry=True,
+    )
+    assert run1["attempts"] == 3 == len(deterministic["calls"])
+    assert run1["next_cursor_remaining"] == 22
+    checkpoint = nh.build_partition_checkpoint(
+        {**run1, "partition_id": part["partition_id"], "conflicting_game_ids": [],
+         "duplicates_deduplicated": 0},
+        plan=PLAN, partition=part,
+    )
+    ok, reasons = nh.verify_partition_checkpoint(checkpoint, plan=PLAN, partition=part)
+    assert ok is True and reasons == []
+
+    # Resume encounters HTTP 302 redirect on cursor=22: only 1 physical request, cursor stays 22
+    deterministic["calls"].clear()
+    deterministic["install"]([
+        FakeResponse(status_code=302, headers={"Location": "https://other.host/games?token=abc"}),
+    ])
+    run2 = nh.fetch_history_window(
+        PLAN, allow_network=True, api_key="k",
+        resume=checkpoint, no_auto_retry=True, timeout=5,
+    )
+    assert run2["status"] == "unavailable"
+    assert run2["network_requests_made"] == 1
+    assert len(deterministic["calls"]) == 1 and "cursor=22" in deterministic["calls"][0]
+    p0 = run2["partitions"][0]
+    assert p0["complete"] is False
+    assert p0["last_http_status"] == 302
+    assert p0["failure"] == "HTTP_302_REDIRECT_BLOCKED"
+    assert p0["next_cursor_remaining"] == 22
+    assert p0["attempts"] == 1
+    assert len(p0["pages"]) == 2
+    assert "other.host" not in json.dumps(run2)
+    # Original checkpoint remains valid and resumable afterward
+    ok_after, reasons_after = nh.verify_partition_checkpoint(checkpoint, plan=PLAN, partition=part)
+    assert ok_after is True and reasons_after == []
+    deterministic["calls"].clear()
+    deterministic["install"]([FakeResponse(payload=_payload([_game(5)], None))])
+    run3 = nh.fetch_history_window(
+        PLAN, allow_network=True, api_key="k",
+        resume=checkpoint, no_auto_retry=True, timeout=5,
+    )
+    assert run3["status"] == "ok"
+    assert run3["partitions"][0]["complete"] is True
+    assert run3["partitions"][0]["unique_games_observed"] == 5
+    assert run3["network_requests_made"] == len(deterministic["calls"]) == 1
+
+
+def test_failed_connection_still_counts_as_physical_attempt(deterministic):
+    """Physical HTTP attempt is counted once even when connection raises an exception."""
+    deterministic["pacing_on"]()
+    deterministic["install"]([
+        FakeResponse(status_code=0, exc=__import__("requests").exceptions.ConnectTimeout("timeout")),
+    ])
+    part = PLAN["partitions"][0]
+    run = nh._paginate_games(
+        part["url"], api_key="k", timeout=5, max_requests=10,
+        deadline=deterministic["clock"][0] + 300, no_auto_retry=True,
+    )
+    assert run["failure"] == "CONNECT_TIMEOUT"
+    assert run["attempts"] == 1
+    assert len(deterministic["calls"]) == 1
+    assert run["last_http_status"] is None
+
+
+@pytest.mark.parametrize("status_code", [301, 302])
+def test_fetch_historical_games_blocks_redirects_without_retry(deterministic, status_code):
+    """Public fetch_historical_games path passes allow_redirects=False and stops on 3xx."""
+    deterministic["pacing_on"]()
+    records = deterministic["install"]([
+        FakeResponse(
+            status_code=status_code,
+            headers={"Location": "https://redirect.invalid/?token=SECRET_Q"},
+        ),
+        FakeResponse(payload=_payload([_game(1)], None)),
+    ])
+    games, diag = nh.fetch_historical_games(
+        seasons=[2026], allow_network=True, api_key="SECRET_BDL_KEY",
+        max_elapsed_seconds=10000,
+    )
+    assert games == []
+    assert diag["pagination_complete"] is False
+    assert diag["last_http_status"] == status_code
+    assert diag["pagination_failure_reason"] == f"HTTP_{status_code}_REDIRECT_BLOCKED"
+    assert diag["network_requests_made"] == 1
+    assert len(deterministic["calls"]) == 1
+    assert records[0]["allow_redirects"] is False
+    dumped = json.dumps(diag)
+    assert "redirect.invalid" not in dumped
+    assert "SECRET_Q" not in dumped
+    assert "SECRET_BDL_KEY" not in dumped

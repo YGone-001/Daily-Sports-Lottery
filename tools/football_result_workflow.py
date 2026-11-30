@@ -5,12 +5,13 @@ Subcommands::
     python -m tools.football_result_workflow select --data-dir data
     python -m tools.football_result_workflow acquire --dates 2026-10-29 --allow-network --max-requests 1
     python -m tools.football_result_workflow preview --evidence reports/football-result-evidence/...
+    python -m tools.football_result_workflow execute --data-dir data --evidence-dir ... --confirm-production-write
 
 ``acquire`` performs one request per requested date through the existing
-``utils.fetcher_500.fetch_finished_matches`` adapter. There is no retry, no paid
-provider and no production write. Settlement execution is intentionally not
-implemented here; a later separately authorized operation must reuse the
-existing lifecycle/settlement/evaluation machinery rather than this preview.
+``utils.fetcher_500.fetch_finished_matches`` adapter. ``select``, ``preview`` and
+``run`` never execute production settlement. ``execute`` is strictly gated by
+bound manifests, exact preview/store digests, explicit ``--confirm-production-write``,
+and ``DSL_RUNTIME_WRITES_ENABLED=true``, and writes only the three authorized stores.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ BEIJING = timezone(timedelta(hours=8), name="Asia/Shanghai")
 EXIT_OK = 0
 EXIT_BLOCKED = 2
 EXIT_PREVIEW_BLOCKED = 4
+EXIT_PARTIAL_WRITE = 5
 
 PROTECTED = (
     "daily_matches.json",
@@ -363,13 +365,20 @@ def _preview(data_dir: Path, evidence_dir: Path, evidence_path: str | None,
                         "missing_evidence_path": path_str, "preview": None}
             digest = _sha(path.read_bytes())
             registered = None
+            matched_req = None
             for req in manifest.get("requests") or []:
                 if req.get("evidence_path") == path_str:
                     registered = req.get("evidence_sha256")
+                    matched_req = req
                     break
             if registered and registered != digest:
                 return {"status": "BLOCKED", "reason": "EVIDENCE_DIGEST_MISMATCH",
                         "evidence_path": path_str, "preview": None}
+            if matched_req and matched_req.get("raw_evidence_path") and matched_req.get("raw_evidence_sha256"):
+                raw_path = Path(matched_req["raw_evidence_path"])
+                if not raw_path.is_file() or _sha(raw_path.read_bytes()) != matched_req["raw_evidence_sha256"]:
+                    return {"status": "BLOCKED", "reason": "RAW_EVIDENCE_DIGEST_MISMATCH",
+                            "raw_evidence_path": matched_req["raw_evidence_path"], "preview": None}
             part, part_observed = _load_rows(path)
             rows.extend(part)
             observed = max([x for x in (observed, part_observed) if x], default=None)
@@ -389,12 +398,14 @@ def _preview(data_dir: Path, evidence_dir: Path, evidence_path: str | None,
                             consumed_evidence=consumed)
     preview["target_scope"] = target_scope
     # 证据级分层：执行级预览要求 manifest 绑定 + 全部已消费证据文件经登记
-    # 摘要核验。未登记/未核验/未绑定 → 一律 RESEARCH_ONLY（研究用途），
+    # 摘要核验 + 有效观测时间戳。未登记/未核验/未绑定 → 一律 RESEARCH_ONLY，
     # 绝不静默升格为可执行候选。
+    from utils.football_result_history import _parse_aware
     all_verified = bool(consumed) and all(
         c.get("verified_against_manifest") is True for c in consumed)
+    has_observed = _parse_aware(observed) is not None
     preview["preview_grade"] = ("EXECUTION_GRADE"
-                                if all_verified and target_scope != "UNBOUND"
+                                if all_verified and target_scope != "UNBOUND" and has_observed
                                 else "RESEARCH_ONLY")
     preview["execution_eligible"] = preview["preview_grade"] == "EXECUTION_GRADE"
     if outside_manifest:
@@ -425,7 +436,59 @@ def _emit(value: dict, output: str | None, data_dir: Path) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _execute(args: argparse.Namespace, data_dir: Path, evidence_dir: Path) -> tuple[dict, int]:
+    from utils.football_result_history import (
+        EXEC_ALREADY_IDENTICAL,
+        EXEC_CONFLICT,
+        EXEC_CREATED,
+        EXEC_PARTIAL_WRITE,
+        EXEC_REJECTED,
+        execute_historical_settlement,
+    )
+
+    if args.receipt:
+        _assert_safe(Path(args.receipt).resolve(), data_dir)
+    if args.backup_dir:
+        _assert_safe(Path(args.backup_dir).resolve(), data_dir)
+
+    result = execute_historical_settlement(
+        data_dir=data_dir,
+        evidence_dir=evidence_dir,
+        preview_path=Path(args.preview).resolve(),
+        expected_preview_sha256=args.expected_preview_sha256.strip(),
+        target_manifest_path=Path(args.target_manifest).resolve(),
+        expected_target_manifest_sha256=args.expected_target_manifest_sha256.strip(),
+        expected_generation=args.expected_generation,
+        expected_store_hashes_path=Path(args.expected_store_hashes).resolve(),
+        confirm_production_write=bool(args.confirm_production_write),
+        code_sha=_code_sha(),
+        expected_code_sha=args.expected_code_sha.strip() if args.expected_code_sha else None,
+        replay_manifest_path=Path(args.replay_manifest).resolve() if args.replay_manifest else None,
+        expected_replay_manifest_sha256=(
+            args.expected_replay_manifest_sha256.strip()
+            if args.expected_replay_manifest_sha256
+            else None
+        ),
+        expected_target_scope=args.target_scope,
+        expected_parser_version=args.expected_parser_version,
+        cli_match_ids=args.match_id or None,
+        receipt_path=Path(args.receipt).resolve() if args.receipt else None,
+        backup_dir=Path(args.backup_dir).resolve() if args.backup_dir else None,
+        repo_root=ROOT,
+    )
+    status = result.get("status")
+    if status in (EXEC_CREATED, EXEC_ALREADY_IDENTICAL):
+        return result, EXIT_OK
+    if status == EXEC_PARTIAL_WRITE:
+        return result, EXIT_PARTIAL_WRITE
+    if status in (EXEC_REJECTED, EXEC_CONFLICT):
+        return result, EXIT_PREVIEW_BLOCKED
+    return result, EXIT_BLOCKED
+
+
 def main(argv: list[str] | None = None) -> int:
+    from utils.football_result_history import PARSER_VERSION
+
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("select", "acquire", "preview", "run"):
@@ -440,15 +503,46 @@ def main(argv: list[str] | None = None) -> int:
         child.add_argument("--allow-network", action="store_true")
         child.add_argument("--max-requests", type=int, default=0)
         child.add_argument("--output")
+
+    exec_cmd = sub.add_parser("execute")
+    exec_cmd.add_argument("--data-dir")
+    exec_cmd.add_argument("--evidence-dir", default=str(DEFAULT_EVIDENCE_DIR))
+    exec_cmd.add_argument("--preview", required=True)
+    exec_cmd.add_argument("--expected-preview-sha256", required=True)
+    exec_cmd.add_argument("--target-manifest", required=True)
+    exec_cmd.add_argument("--expected-target-manifest-sha256", required=True)
+    exec_cmd.add_argument("--replay-manifest")
+    exec_cmd.add_argument("--expected-replay-manifest-sha256")
+    exec_cmd.add_argument("--expected-generation", required=True, type=int)
+    exec_cmd.add_argument("--expected-store-hashes", required=True)
+    exec_cmd.add_argument(
+        "--target-scope",
+        default="BOUND_MANIFEST",
+        choices=("BOUND_MANIFEST", "BOUND_EXPLICIT_WITHIN_MANIFEST"),
+    )
+    exec_cmd.add_argument("--expected-code-sha")
+    exec_cmd.add_argument("--expected-parser-version", default=PARSER_VERSION)
+    exec_cmd.add_argument("--match-id", action="append", default=[])
+    exec_cmd.add_argument("--receipt")
+    exec_cmd.add_argument("--backup-dir")
+    exec_cmd.add_argument("--confirm-production-write", action="store_true")
+    exec_cmd.add_argument("--output")
+
     args = parser.parse_args(argv)
 
-    if args.max_targets < 1 or args.max_targets > 100:
-        raise SystemExit("--max-targets must be 1..100")
     data_dir = Path(args.data_dir).resolve() if args.data_dir else Path(config.DATA_DIR).resolve()
     evidence_dir = Path(args.evidence_dir).resolve()
     _assert_safe(evidence_dir, data_dir)
     if args.output:
         _assert_safe(Path(args.output).resolve(), data_dir)
+
+    if args.command == "execute":
+        result, exit_code = _execute(args, data_dir, evidence_dir)
+        _emit(result, args.output, data_dir)
+        return exit_code
+
+    if args.max_targets < 1 or args.max_targets > 100:
+        raise SystemExit("--max-targets must be 1..100")
 
     dates = list(dict.fromkeys(args.date + [d for chunk in args.dates for d in chunk.split(",") if d]))
 
