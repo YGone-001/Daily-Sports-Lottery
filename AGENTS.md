@@ -1717,6 +1717,75 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
     **绝不**隐式重试、**绝不**持久化响应 `Location` 目标，并完整保留既有断点游标
     `next_cursor_remaining` 与已落盘数据集。
 
+### 4.50 篮球研究基础设施：研究/生产隔离与时间点可用性契约
+
+`research/` 是**离线研究**包，与生产运行期严格分离。它只消费已认证数据集，
+产出研究特征、切分清单与评价接口；**绝不**写入 `data/`、创建生产快照/结算/评估行、
+训练或晋升生产模型、发起任何体育数据源网络请求。
+
+- **模块职责（不得重复实现既有能力）**
+  - `research/certified_dataset.py`：数据集 + 认证文件的显式路径载入与绑定校验。
+  - `research/availability.py`：时间点可用性契约（唯一的时间语义裁决处）。
+  - `research/team_state.py`：按**结果可用时间**推进的球队状态机；
+    Elo 参数与更新公式取自 `utils.nba_team_strength`，不得另立一套常数。
+  - `research/features.py`：赛前特征数据集（特征/标签严格分离）。
+  - `research/splits.py`：时间切分清单；`research/metrics.py`：评价接口；
+    `research/market_readiness.py`：只读历史赔率映射审计；
+    `research/cli.py`：唯一入口，显式输入输出路径。
+  - 球队编码、中文队名映射一律复用 `utils.nba_schedule`；分类指标一律复用
+    `utils.nba_model_evaluation.evaluate_rows`。**禁止**新建等价引擎或映射表。
+- **认证绑定不得假定**：认证产物**不含**数据集文件哈希。研究输入必须重算
+  「数据集文件中的逐场内容摘要」并与认证载荷内嵌数据集比对；
+  不一致即 `certification_dataset_binding_failed`，不得按目录约定推定。
+- **时间点可用性契约（本仓库最重要的研究红线）**
+  - 七个时间概念必须分开：`scheduled_start_at`、`actual_start_at`、`actual_end_at`、
+    `source_observed_at`、`result_available_at`、`feature_as_of`、`research_generated_at`。
+  - 本数据源**不提供**实际开赛/结束时刻；研究记录中这两个字段恒为 `None`，
+    **不得**用「开赛 + 固定时长」推算后冒充真实时间。
+  - 两种模式必须显式选择并写入产物：`STRICT_OBSERVED_AS_OF`（只认真实观测证据）与
+    `RETROSPECTIVE_CONSERVATIVE_REPLAY`（显式保守假设，`retrospective_only=true`）。
+  - 边界一律严格小于：`result_available_at < feature_as_of`。
+  - 回溯默认采用**封闭比赛日**：结果在其假定结束时刻所在北京日的次日 00:00 才可用。
+    该策略永不比既有日块口径更宽松；`closed_day_block=false` 只能显式开启。
+  - **不得**因为严格模式可用样本少就静默切换模式。两个认证数据集都是事后批量采集，
+    严格模式下历史样本为 0 是**真实结论**，不是实现缺陷。
+- **特征/标签隔离**：标签（`home_win` / 比分 / 分差 / 总分）只能来自目标比赛自身终场结果，
+  绝不进入特征计算。目标比赛自身结果恒不参与其特征（可用时间必然晚于自身开赛时刻）。
+- **不可用特征**：`offensive rating`、`defensive rating`、`pace`、球员/阵容/伤病特征
+  在缺少 possessions 与 box score 时**一律不可用**；场均净胜分不得改名为效率指标。
+- **切分约束**：禁止随机打乱、禁止全量标准化后再切分、禁止用测试窗口调参。
+  2026–27 窗口已用于一次无调参重放，必须标注
+  `PREVIOUSLY_INSPECTED_TEMPORAL_EVALUATION_WINDOW`，`untouched_holdout_available=false`。
+- **研究产物目录**：一律写入 `reports/`（本地、不入远端）。CLI 的输出路径守卫会拒绝
+  逃逸研究根目录与任何指向 `data/` 的写入。测试不得依赖本机 `reports/` 真实证据，
+  只用合成夹具。
+- **真实历史回测 ≠ 真实生产评估**：研究回测结果不得写入
+  `data/evaluation_rows.json`，不得描述为生产预测成绩，不得用于模型晋升。
+
+### 4.51 认证语义：空 IST 分区与截止后计数口径
+
+`utils/nba_history.py::certify_history_window` 必须把「证据状态」与「认证结论」分开表达：
+
+- `partition_completion_status` 区分 `EXHAUSTED` / `NOT_EXHAUSTED` / `REQUEST_FAILED` /
+  `NOT_REQUESTED`；**已请求不等于已耗尽**。
+- `ist_crosscheck_evidence_status` 取值必须能区分：非空且一致（`POSITIVE_MATCH_EVIDENCE`）、
+  非空但冲突、**合法空分区**（`VACUOUS_EMPTY_PARTITION`）、
+  **应出现却为空**（`UNEXPECTED_EMPTY_PARTITION`）、请求失败、未请求、未耗尽。
+- 空分区**不等于**正面同 ID 匹配证据（`vacuous_evidence=true`），也**不得**无条件判失败；
+  合法空分区必须给出 `empty_partition_reason` 与非空 `coverage_evidence_basis`。
+- 主分区若出现 Cup 决赛（`ist_stage` 含 `championship`），而 `season_type=ist` 分区返回空，
+  属于自相矛盾，必须 fail closed（`IST_PARTITION_UNEXPECTEDLY_EMPTY`）。
+- `season_type=ist` 在实测中只选中 Cup 决赛，**不是**小组赛过滤器。Cup 小组赛覆盖
+  由主分区 `ist_stage` 结构不变式（60 场 / 6 组 × 10 / 每队 4 场）单独证明，
+  与决赛分区交叉核验是两件事，`cup_group_stage_evidence` 必须分开记录。
+- 截止后计数有三种口径，不得混用或互相替代：
+  `post_cutoff_raw_records`（原始记录数）、`post_cutoff_final_games` /
+  `post_cutoff_non_final_records`（其中已完赛 / 未完赛）、
+  `dataset_excluded_post_cutoff_count`（装配阶段计数；认证器按开赛时刻预过滤，恒为 0）。
+- 新增字段一律**增量**：既有 `reasons`、`CURRENT_SEASON_WINDOW_COMPLETE`、
+  `regular_season_games`、内嵌 `dataset` 的语义与取值不得改变；
+  任何真实认证产物、计划哈希与原始响应**不得**修改，重放只能写入新的本地研究目录。
+
 ---
 
 ## 五、本地报告与交付顺序

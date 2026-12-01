@@ -969,6 +969,23 @@ def fetch_historical_games(
 WINDOW_VERIFIED = "VERIFIED"
 WINDOW_UNRESOLVED = "UNRESOLVED"
 
+# 分区完成状态（与「认证结论」分开表达，避免把「已请求」当成「已耗尽」）。
+PARTITION_STATUS_EXHAUSTED = "EXHAUSTED"
+PARTITION_STATUS_NOT_EXHAUSTED = "NOT_EXHAUSTED"
+PARTITION_STATUS_FAILED = "REQUEST_FAILED"
+PARTITION_STATUS_NOT_REQUESTED = "NOT_REQUESTED"
+
+# IST 交叉核验的证据状态。空分区**不等于**正面同 ID 匹配证据。
+IST_EVIDENCE_POSITIVE_MATCH = "POSITIVE_MATCH_EVIDENCE"
+IST_EVIDENCE_NON_EMPTY_WITH_CONFLICT = "NON_EMPTY_WITH_CONFLICT"
+IST_EVIDENCE_VACUOUS_EMPTY = "VACUOUS_EMPTY_PARTITION"
+IST_EVIDENCE_UNEXPECTED_EMPTY = "UNEXPECTED_EMPTY_PARTITION"
+IST_EVIDENCE_PARTITION_NOT_REQUESTED = "PARTITION_NOT_REQUESTED"
+IST_EVIDENCE_PARTITION_FAILED = "PARTITION_REQUEST_FAILED"
+IST_EVIDENCE_PARTITION_NOT_EXHAUSTED = "PARTITION_NOT_EXHAUSTED"
+
+REASON_IST_UNEXPECTED_EMPTY = "IST_PARTITION_UNEXPECTEDLY_EMPTY"
+
 PARTITION_ALL_NON_PRESEASON = "ALL_NON_PRESEASON_TYPES"
 PARTITION_IST_CROSSCHECK = "NBA_CUP_IST_CROSSCHECK"
 
@@ -1170,6 +1187,8 @@ def certify_history_window(plan: dict, fetched: dict, *, previous_games: Iterabl
                 primary_raw.setdefault(str(raw["id"]), raw)
 
     post_cutoff = 0
+    post_cutoff_final = 0
+    post_cutoff_non_final = 0
     postponed: list[str] = []
     not_final: list[str] = []
     pre_cutoff_ids: set[str] = set()
@@ -1183,6 +1202,11 @@ def certify_history_window(plan: dict, fetched: dict, *, previous_games: Iterabl
             continue
         if kickoff >= cutoff:
             post_cutoff += 1
+            post_state = str(raw.get("status_state") or "").strip().lower()
+            if post_state == "final" and raw.get("postponed") is not True:
+                post_cutoff_final += 1
+            else:
+                post_cutoff_non_final += 1
             continue
         pre_cutoff_ids.add(gid)
         state = str(raw.get("status_state") or "").strip().lower()
@@ -1206,7 +1230,58 @@ def certify_history_window(plan: dict, fetched: dict, *, previous_games: Iterabl
     if dataset["conflicting_game_ids"]:
         reasons.append("DATASET_CONFLICTING_GAME_IDS")
 
+    # 分区完成状态：把「未请求 / 请求失败 / 未耗尽 / 已耗尽」分开表达。
+    partition_completion_status: dict[str, dict] = {}
+    for planned in plan["partitions"]:
+        got = parts.get(planned["partition_id"])
+        if got is None:
+            status = PARTITION_STATUS_NOT_REQUESTED
+        elif got.get("failure"):
+            status = PARTITION_STATUS_FAILED
+        elif not got.get("complete"):
+            status = PARTITION_STATUS_NOT_EXHAUSTED
+        else:
+            status = PARTITION_STATUS_EXHAUSTED
+        partition_completion_status[planned["partition_id"]] = {
+            "requested": got is not None,
+            "complete": bool(got.get("complete")) if got else False,
+            "failure": (got or {}).get("failure"),
+            "next_cursor_remaining": (got or {}).get("next_cursor_remaining"),
+            "pages_fetched": len((got or {}).get("pages") or []),
+            "completion_status": status,
+        }
+
+    # NBA Cup 小组赛结构证据：与「Cup 决赛分区交叉核验」是两件不同的事，分开记录。
+    group_games = [g for g in dataset["games"]
+                   if isinstance(g.get("ist_stage"), str) and g["ist_stage"].strip()
+                   and _ist_is_regular_stage(g["ist_stage"].strip().lower())]
+    group_per_group: dict[str, int] = {}
+    group_per_team: dict[str, int] = {}
+    for g in group_games:
+        stage = g["ist_stage"].strip()
+        group_per_group[stage] = group_per_group.get(stage, 0) + 1
+        group_per_team[g["home_code"]] = group_per_team.get(g["home_code"], 0) + 1
+        group_per_team[g["away_code"]] = group_per_team.get(g["away_code"], 0) + 1
+    group_stage_evidence = {
+        "group_stage_games": len(group_games),
+        "distinct_groups": len(group_per_group),
+        "games_per_group": dict(sorted(group_per_group.items())),
+        "teams_with_group_games": len(group_per_team),
+        "every_team_exactly_four_regular_stage_games": (
+            bool(group_per_team) and all(v == 4 for v in group_per_team.values())),
+        "group_only_window": bool(group_per_team) and all(v == 4 for v in group_per_team.values()),
+        "present": bool(group_games),
+    }
+
+    # 主分区里若出现 Cup 决赛（ist_stage 含 championship），season_type=ist 分区就必须返回它。
+    primary_championship_ids = sorted(
+        gid for gid, raw in primary_raw.items()
+        if isinstance(raw.get("ist_stage"), str) and "championship" in raw["ist_stage"].strip().lower())
+
     crosscheck = None
+    ist_evidence_status = IST_EVIDENCE_PARTITION_NOT_REQUESTED
+    empty_partition_reason = None
+    coverage_evidence_basis = "NONE"
     ist = parts.get(PARTITION_IST_CROSSCHECK)
     if ist is not None:
         ist_raw: dict[str, dict] = {}
@@ -1220,12 +1295,46 @@ def certify_history_window(plan: dict, fetched: dict, *, previous_games: Iterabl
             reasons.append("NBA_CUP_SCOPE_GAP")
         if mismatched:
             reasons.append("OVERLAPPING_CATEGORY_CONFLICT")
+
+        if ist.get("failure"):
+            ist_evidence_status = IST_EVIDENCE_PARTITION_FAILED
+            coverage_evidence_basis = "PARTITION_REQUEST_FAILED"
+        elif not ist.get("complete"):
+            ist_evidence_status = IST_EVIDENCE_PARTITION_NOT_EXHAUSTED
+            coverage_evidence_basis = "PARTITION_NOT_EXHAUSTED"
+        elif not ist_raw:
+            # 空分区既不是正面证据，也不能无条件判失败：必须有明确的窗口语义。
+            if primary_championship_ids:
+                ist_evidence_status = IST_EVIDENCE_UNEXPECTED_EMPTY
+                empty_partition_reason = (
+                    "PRIMARY_CONTAINS_CUP_CHAMPIONSHIP_BUT_IST_PARTITION_IS_EMPTY")
+                coverage_evidence_basis = "CONFLICTING_EMPTY_PARTITION"
+                reasons.append(REASON_IST_UNEXPECTED_EMPTY)
+            else:
+                ist_evidence_status = IST_EVIDENCE_VACUOUS_EMPTY
+                empty_partition_reason = "WINDOW_CONTAINS_NO_IST_SEASON_TYPE_GAME"
+                coverage_evidence_basis = ("CUP_GROUP_STAGE_STRUCTURE"
+                                           if group_stage_evidence["present"] else "NONE")
+        elif missing or mismatched:
+            ist_evidence_status = IST_EVIDENCE_NON_EMPTY_WITH_CONFLICT
+            coverage_evidence_basis = "IST_PARTITION_CONFLICT"
+        else:
+            ist_evidence_status = IST_EVIDENCE_POSITIVE_MATCH
+            coverage_evidence_basis = "IST_PARTITION_POSITIVE_MATCH"
+
         crosscheck = {
             "ist_ids_observed": len(ist_raw),
             "overlap_deduplicated": len(set(ist_raw) & set(primary_raw)),
             "ist_ids_missing_from_primary": missing,
             "ist_ids_content_mismatch": mismatched,
             "counted_once": True,
+            "ist_observed_count": len(ist_raw),
+            "ist_crosscheck_evidence_status": ist_evidence_status,
+            "empty_partition_reason": empty_partition_reason,
+            "coverage_evidence_basis": coverage_evidence_basis,
+            "vacuous_evidence": ist_evidence_status == IST_EVIDENCE_VACUOUS_EMPTY,
+            "primary_cup_championship_ids": primary_championship_ids,
+            "cup_group_stage_evidence": group_stage_evidence,
         }
 
     certified = {g["provider_game_id"]: g for g in dataset["games"] + dataset["excluded_competitions"]}
@@ -1282,12 +1391,29 @@ def certify_history_window(plan: dict, fetched: dict, *, previous_games: Iterabl
         "primary_unique_games": len(primary_raw),
         "pre_cutoff_games": len(pre_cutoff_ids),
         "post_cutoff_games_excluded": post_cutoff,
+        "post_cutoff_raw_records": post_cutoff,
+        "post_cutoff_final_games": post_cutoff_final,
+        "post_cutoff_non_final_records": post_cutoff_non_final,
+        "dataset_excluded_post_cutoff_count": dataset["excluded_post_cutoff"],
+        "post_cutoff_count_semantics": {
+            "post_cutoff_raw_records": "raw provider records whose kick-off is at or after the cutoff",
+            "post_cutoff_final_games": "of those raw records, the ones already confirmed final",
+            "post_cutoff_non_final_records": "of those raw records, the ones not final yet (scheduled/postponed)",
+            "dataset_excluded_post_cutoff_count": (
+                "assemble_historical_dataset counter; the certifier pre-filters by kick-off, so this "
+                "counter is 0 by construction inside the certification payload and must not be compared "
+                "directly with the raw-record counter"),
+        },
         "pre_cutoff_postponed_ids": sorted(postponed),
         "pre_cutoff_not_final_ids": sorted(not_final),
         "regular_season_games": dataset["regular_season_count"],
         "excluded_competition_count": dataset["excluded_competition_count"],
         "competition_breakdown": dataset["competition_breakdown"],
         "ist_crosscheck": crosscheck,
+        "partition_completion_status": partition_completion_status,
+        "ist_crosscheck_evidence_status": ist_evidence_status,
+        "coverage_evidence_basis": coverage_evidence_basis,
+        "cup_group_stage_evidence": group_stage_evidence,
         "reconciliation": reconciliation,
         "dataset": dataset,
         "production_store_write": False,

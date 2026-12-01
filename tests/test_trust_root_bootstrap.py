@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v10-nba-evidence-strength-shadow"
+SCOPE_VERSION = "offline-root-pilot-v11-basketball-research-foundation"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -178,7 +178,26 @@ ALLOWED_PATHS = frozenset((
     "tests/test_prospective_coverage_guard.py",
     # resumable NBA historical pagination and recovery regressions
     "tests/test_nba_history_resume.py",
-    "tests/test_phase7b_recovery.py"))
+    "tests/test_phase7b_recovery.py",
+    # basketball research foundation (offline feature pipeline + certification semantics)
+    "research/__init__.py",
+    "research/errors.py",
+    "research/certified_dataset.py",
+    "research/availability.py",
+    "research/team_state.py",
+    "research/features.py",
+    "research/splits.py",
+    "research/metrics.py",
+    "research/market_readiness.py",
+    "research/cli.py",
+    "tests/conftest.py",
+    "tests/test_research_certified_dataset.py",
+    "tests/test_research_availability.py",
+    "tests/test_research_team_state.py",
+    "tests/test_research_features.py",
+    "tests/test_research_splits_isolation.py",
+    "tests/test_nba_certification_semantics.py",
+    "docs/basketball-research-foundation.md"))
 
 
 @pytest.fixture(scope="session", autouse=True)

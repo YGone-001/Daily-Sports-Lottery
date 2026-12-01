@@ -1,0 +1,276 @@
+# 篮球研究基础设施（`research/`）
+
+本文件说明篮球历史研究的**长期契约**与使用方式。它只描述稳定设计与接口，
+不承载任何阶段报告、不复制真实比赛数据。
+
+---
+
+## 一、定位与边界
+
+`research/` 是离线研究包，与生产运行期（`utils/`、`models/`、`tools/`、`app.py`）
+严格分离。
+
+| 允许 | 禁止 |
+| --- | --- |
+| 读取已认证数据集与认证文件 | 写入 `data/*.json` 任何受保护存储 |
+| 生成研究特征、切分清单、评价结果 | 创建生产预测快照 / 结算 / 评估行 |
+| 只读访问历史赔率存储做映射审计 | 训练或晋升生产模型 |
+| 写入 `reports/` 下的研究目录 | 发起任何体育数据源网络请求 |
+| 复用既有球队映射与评估内核 | 新建等价的 Elo 引擎 / 球队映射 / 指标公式 |
+
+研究产物**不得**被描述为真实生产预测成绩，也**不得**用于模型晋升。
+
+---
+
+## 二、模块地图
+
+```text
+research/
+├── __init__.py            版本常量 + 确定性摘要 + 文件摘要
+├── errors.py              ResearchError(reason, detail) —— 一律 fail closed
+├── certified_dataset.py   数据集 + 认证载入、绑定校验、规范化研究记录
+├── availability.py        时间点可用性契约（唯一时间语义裁决处）
+├── team_state.py          按结果可用时间推进的球队状态机
+├── features.py            赛前特征数据集（特征/标签分离）
+├── splits.py              时间切分清单
+├── metrics.py             评价指标接口（复用既有核心）
+├── market_readiness.py    历史赔率映射可用性审计（只读）
+└── cli.py                 唯一命令行入口
+```
+
+---
+
+## 三、认证数据集适配器
+
+### 3.1 绑定规则
+
+认证产物内嵌了认证时使用的数据集，但**没有**记录数据集文件的 SHA-256。
+因此绑定关系不能按目录约定推定，必须重算：
+
+```text
+games_digest(dataset.json["games"])  ==  games_digest(certification["dataset"]["games"])
+```
+
+其中 `games_digest` 是「逐场规范化内容摘要，再按 `provider_game_id` 排序后的列表摘要」。
+文件 SHA-256 另外单独记录，用于证据追溯。
+
+### 3.2 拒绝清单（全部 fail closed）
+
+| 原因码 | 含义 |
+| --- | --- |
+| `dataset_path_not_found` | 数据集文件不存在 |
+| `dataset_sha256_mismatch` | 与调用方声明的哈希不一致 |
+| `certification_not_verified` | 认证结论不是 `VERIFIED` |
+| `certification_window_incomplete` | `window_complete != true` |
+| `certification_has_reasons` | 认证带有未解决原因 |
+| `certification_plan_digest_missing` | 认证未绑定计划摘要 |
+| `certification_dataset_binding_failed` | 数据集与认证载荷内容不一致 |
+| `dataset_not_regular_season_only` | 数据集不是常规赛口径 |
+| `dataset_claims_production_write` | 数据集声称写入了生产存储 |
+| `dataset_regular_season_count_mismatch` | 声明场次与实际不符 |
+| `dataset_reports_conflicts` | 数据集自带冲突记录 |
+| `research_dataset_invalid` | 逐场校验失败（见下） |
+| `duplicate_provider_game_id_across_datasets` | 跨数据集赛事 ID 冲突 |
+
+逐场校验覆盖：赛季、竞赛类型、常规赛资格、完赛状态、球队编码、主客方向、
+比分合法性、开赛时刻、截止时刻、证据字段完整性。
+
+> 注意：认证数据集字段 `nba_home_team_id` 实际存的是 **BALLDONTLIE 球队 ID**
+> （`utils.nba_history.parse_historical_games` 写入 `raw["home_team"]["id"]`）。
+> 研究层按 balldontlie 映射校验，并在记录上标注
+> `provider_team_id_namespace = "balldontlie"`，不按字段名误用 NBA 官方 ID。
+
+---
+
+## 四、时间点可用性契约
+
+### 4.1 七个时间概念
+
+| 概念 | 来源 | 说明 |
+| --- | --- | --- |
+| `scheduled_start_at` | 提供方 `datetime` | 计划开赛，带明确 UTC 偏移 |
+| `actual_start_at` | — | 本数据源**不提供**，恒为 `None` |
+| `actual_end_at` | — | 本数据源**不提供**，恒为 `None` |
+| `source_observed_at` | 页级接收时刻 | 本应用实际观测到该记录的时间（真实证据） |
+| `result_available_at` | 由策略推导 | 该结果在本契约下允许被使用的最早时刻 |
+| `feature_as_of` | 目标比赛开赛时刻 | 生成赛前特征的截止时间 |
+| `research_generated_at` | 挂钟 | 执行离线研究的时间，**不进入**确定性摘要 |
+
+### 4.2 两种模式
+
+```python
+from research.availability import AvailabilityPolicy, MODE_STRICT, MODE_RETROSPECTIVE
+
+strict = AvailabilityPolicy(mode=MODE_STRICT)
+retro  = AvailabilityPolicy(mode=MODE_RETROSPECTIVE)                       # 默认：封闭比赛日
+retro_delay = AvailabilityPolicy(mode=MODE_RETROSPECTIVE,
+                                 closed_day_block=False, safety_delay_minutes=120)
+```
+
+| 模式 | `result_available_at` | 证据质量 |
+| --- | --- | --- |
+| `STRICT_OBSERVED_AS_OF` | `max(source_observed_at, assumed_end)`，缺观测即不可用 | `REAL_OBSERVATION_TIMESTAMP` |
+| `RETROSPECTIVE_CONSERVATIVE_REPLAY` | 假定结束所在北京日的次日 00:00 | `ASSUMED_DURATION_NO_ACTUAL_END` |
+
+判定一律 `result_available_at < feature_as_of`（严格小于）。
+
+### 4.3 关于严格模式的真实结论
+
+两个认证数据集都是**事后批量采集**：同一批页面的接收时刻远晚于其中所有比赛的开赛时刻。
+因此在严格模式下，这些历史结果对任何历史目标比赛都不可用，历史样本为 0。
+
+这是数据的真实属性，不是实现缺陷，也**不得**因此静默切换到回溯模式。
+
+---
+
+## 五、球队状态机
+
+### 5.1 推进顺序
+
+```text
+for target in targets (按 feature_as_of 升序):
+    while events[ptr].result_available_at < target.feature_as_of:
+        apply(events[ptr]); ptr += 1
+    snapshot(home), snapshot(away)
+```
+
+- 事件按 `(result_available_at, kickoff, provider_game_id)` 确定性排序；
+- 输入顺序不影响结果；同一 ID 只应用一次；
+- 目标比赛自身结果恒不参与其特征。
+
+### 5.2 Elo 与既有实现的关系
+
+Elo 参数（`prior_elo` / `k_factor` / `home_advantage_elo` / `elo_scale` /
+`season_shrinkage`）与更新公式全部取自 `utils.nba_team_strength`。
+`tests/test_research_team_state.py::test_elo_matches_existing_strength_engine`
+固定了「在同一 `as_of` 上，状态机的 Elo 必须等于 `compute_team_strength`」这一等价性。
+
+### 5.3 赛季过渡
+
+| 策略 | Elo | 滚动窗口 | 生涯累计 |
+| --- | --- | --- | --- |
+| `SHRINK_ELO_RESET_ROLLING_WINDOWS`（默认） | 向先验收缩 | 跨季清空 | 保留 |
+| `SHRINK_ELO_CARRY_ROLLING_WINDOWS` | 向先验收缩 | 跨季沿用 | 保留 |
+
+默认策略在**目标赛季与球队已应用赛季不同**时即视为滚动窗口为空，
+避免开季前几场拿上赛季（甚至季后赛）的「最近 10 场」当状态。
+特征行以 `home_rolling_reset_for_new_season` / `away_rolling_reset_for_new_season` 显式标注。
+
+### 5.4 休息语义
+
+- `days_since_last_assumed_end` —— 基于**假定结束时刻**，不是真实终场；
+  记录级 `rest_basis = "ASSUMED_END_NOT_ACTUAL_END"`。
+- `hours_since_previous_scheduled_start` —— 基于**计划开赛时刻**，与休息时长不是一回事。
+- `back_to_back` —— `days_since_last_assumed_end <= 1`。
+
+---
+
+## 六、特征数据集
+
+### 6.1 行结构
+
+```json
+{
+  "game":       { "provider_game_id": "...", "season": 2026, "...": "..." },
+  "temporal":   { "scheduled_start_utc": "...", "feature_as_of": "...",
+                  "result_available_at": "...", "availability_basis": "...",
+                  "evidence_quality": "...", "retrospective_only": true,
+                  "actual_start_utc": null, "actual_end_utc": null },
+  "features":   { "<feature_name>": "..." },
+  "labels":     { "home_win": 1, "home_score": 110, "away_score": 100,
+                  "home_margin": 10, "total_score": 210 },
+  "quality":    { "disposition": "INCLUDED", "cold_start": false,
+                  "missing_feature_names": [], "data_quality_flags": [] },
+  "provenance": { "dataset_digest": "...", "certification_digest": "...",
+                  "feature_policy_version": "...", "state_policy_version": "..." }
+}
+```
+
+### 6.2 处置枚举
+
+`INCLUDED` / `COLD_START_INCLUDED` / `EXCLUDED_WITH_REASON` /
+`BLOCKED_BY_AVAILABILITY` / `INVALID_INPUT`。
+
+### 6.3 不可用特征（明确不提供）
+
+`offensive rating`、`defensive rating`、`pace`、球员贡献、阵容、伤病、possessions。
+缺少 possessions 与 box score 时，场均净胜分**不是**效率指标，不得改名冒用。
+
+### 6.4 冷启动
+
+无历史样本时 Elo 取 documented 先验并标记 `*_elo_is_prior_default = 1`；
+滚动窗口无样本时输出 `null` 而非 `0.0`；`feature_missing_count` /
+`feature_missing_ratio` 与 `feature_missingness` 汇总随产物输出。
+
+---
+
+## 七、时间切分
+
+```python
+from research.splits import SplitPolicy, build_split_manifest
+manifest = build_split_manifest(rows, policy=SplitPolicy(dev_fraction=0.70,
+                                                         embargo_days=7, warmup_games=100))
+```
+
+- 历史赛季按时间切成 `DEVELOPMENT` / `EMBARGO_EXCLUDED` / `VALIDATION`；
+  最新赛季为 `TEMPORAL_EVALUATION`。
+- 隔离带内比赛不进入任何窗口，避免跨边界的结果可用性污染。
+- 2026–27 窗口已用于一次无调参重放，清单标注
+  `PREVIOUSLY_INSPECTED_TEMPORAL_EVALUATION_WINDOW`，
+  `untouched_holdout_available = false`。
+- 清单显式声明 `random_shuffle=false`、`global_standardisation_before_split=false`、
+  `test_window_used_for_tuning=false`、`feature_selection_from_test_labels=false`。
+
+---
+
+## 八、评价接口
+
+```python
+from research.metrics import evaluate_predictions
+result = evaluate_predictions([{"p_home": 0.62, "y": 1}, ...])
+```
+
+复用 `utils.nba_model_evaluation.evaluate_rows` 的方向命中率 / Brier / LogLoss /
+市场对照；本层只补校准曲线与分差误差。没有分差预测时 `margin_errors.available = false`，
+不伪造 MAE/RMSE。样本量低于阈值时给出 `statistical_limitation` 提示。
+
+---
+
+## 九、命令行
+
+```bash
+# 只校验绑定关系
+python -m research.cli verify \
+  --dataset  <dataset.json> --certification <certification.json>
+
+# 生成研究数据集（可重复 --dataset/--certification 配对）
+python -m research.cli build \
+  --dataset <d2025.json> --certification <c2025.json> \
+  --dataset <d2026.json> --certification <c2026.json> \
+  --out reports/<local-dir> --repeat 2 --shuffle-seed 20261201
+
+# 从已有特征文件重建切分清单 / 审计赔率映射
+python -m research.cli splits --features reports/<local-dir>/features.json
+python -m research.cli market --features reports/<local-dir>/features.json \
+  --odds-store data/odds_snapshots.json
+```
+
+- `--out` 必须落在 `--out-root`（默认 `<repo>/reports`）之内；指向 `data/` 一律拒绝。
+- `--repeat N` 连续执行 N 次并比较内容摘要；`--shuffle-seed` 打乱输入顺序后比对，
+  证明产物与输入顺序无关。
+- CLI 默认零网络：`research/` 不导入任何 HTTP 客户端。
+
+---
+
+## 十、测试
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `tests/test_research_certified_dataset.py` | 输入契约、绑定、逐场拒绝清单 |
+| `tests/test_research_availability.py` | 两种模式、边界、封闭日、时区 |
+| `tests/test_research_team_state.py` | Elo 等价性、滚动窗口、赛季过渡、休息语义 |
+| `tests/test_research_features.py` | 特征/标签隔离、自泄漏、未来泄漏、前缀不变性、打乱确定性 |
+| `tests/test_research_splits_isolation.py` | 切分约束、指标接口、输出路径守卫、零网络、七库不变 |
+| `tests/test_nba_certification_semantics.py` | IST 空分区语义、分区状态、截止后计数口径 |
+
+测试只用合成夹具，不依赖本机 `reports/` 真实证据，Windows 与 Ubuntu 均可运行。
