@@ -236,9 +236,23 @@ def test_metrics_are_computed_on_scored_rows_only(corpus):
     result = _backtest(corpus)
     for model_id, metrics in result["validation_metrics"].items():
         assert metrics["scored_rows"] <= metrics["coverage_rows"]
+        if not metrics["probability_output"]:
+            # 分差模型不产出概率，指标必须为 None 而不是伪造的 0
+            assert metrics["direction_accuracy"] is None
+            assert metrics["binary_brier_score"] is None
+            continue
         assert 0.0 <= metrics["direction_accuracy"] <= 1.0
         assert 0.0 <= metrics["binary_brier_score"] <= 1.0
         assert metrics["binary_log_loss"] >= 0.0
+
+
+def test_margin_model_reports_only_margin_metrics(corpus):
+    result = _backtest(corpus)
+    ridge = result["validation_metrics"]["ridge_margin"]
+    assert ridge["probability_output"] is False
+    assert ridge["margin_errors"]["available"] is True
+    assert ridge["margin_errors"]["sample_count"] == ridge["margin_scored_rows"]
+    assert ridge["margin_errors"]["margin_mae"] is not None
 
 
 def test_common_cohort_requires_every_model(corpus):

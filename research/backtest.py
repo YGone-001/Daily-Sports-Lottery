@@ -746,26 +746,62 @@ def _fit_bundle(training_rows: Sequence[dict], *, lambda_logistic: float,
 
 
 def _metrics_for_scope(records: Sequence[dict], model_ids: Sequence[str]) -> dict:
+    """按模型计算指标。只输出该模型真的提供的预测类型，不伪造缺失的一侧。"""
     output = {}
     for model_id in model_ids:
         subset = [r for r in records if r["model_id"] == model_id]
-        probability_rows = _prob_rows(subset)
-        evaluated = evaluate_predictions(probability_rows)
+        spec = MODEL_SPECS[model_id]
         margin_rows = [r for r in subset
                        if r["prediction_status"] == STATUS_OK and r["predicted_home_margin"] is not None]
-        output[model_id] = {
+        entry = {
             "coverage_rows": len(subset),
-            "scored_rows": evaluated["sample_count"],
-            "coverage_ratio": round(len(probability_rows) / len(subset), 6) if subset else None,
-            "direction_accuracy": evaluated["direction_accuracy"],
-            "binary_brier_score": evaluated["binary_brier_score"],
-            "binary_log_loss": evaluated["binary_log_loss"],
-            "calibration": evaluated["calibration"],
-            "margin_errors": evaluated["margin_errors"],
-            "statistical_limitation": evaluated["statistical_limitation"],
+            "probability_output": spec.probability_output,
+            "margin_output": spec.margin_output,
             "margin_scored_rows": len(margin_rows),
         }
+        if spec.probability_output:
+            probability_rows = _prob_rows(subset)
+            evaluated = evaluate_predictions(probability_rows)
+            entry.update({
+                "scored_rows": evaluated["sample_count"],
+                "coverage_ratio": round(len(probability_rows) / len(subset), 6) if subset else None,
+                "direction_accuracy": evaluated["direction_accuracy"],
+                "binary_brier_score": evaluated["binary_brier_score"],
+                "binary_log_loss": evaluated["binary_log_loss"],
+                "calibration": evaluated["calibration"],
+                "statistical_limitation": evaluated["statistical_limitation"],
+            })
+        else:
+            entry.update({
+                "scored_rows": 0,
+                "coverage_ratio": 0.0,
+                "direction_accuracy": None,
+                "binary_brier_score": None,
+                "binary_log_loss": None,
+                "calibration": None,
+                "statistical_limitation": "margin-only model: no probability output by design",
+            })
+        entry["margin_errors"] = margin_errors(subset, model_id)
+        output[model_id] = entry
     return output
+
+
+def margin_errors(records: Sequence[dict], model_id: str) -> dict:
+    """分差误差；没有分差预测时返回不可用，而不是 0。"""
+    pairs = [(r["predicted_home_margin"], r["actual_home_margin"]) for r in records
+             if r["model_id"] == model_id and r["predicted_home_margin"] is not None]
+    if not pairs:
+        return {"available": False, "sample_count": 0, "margin_mae": None, "margin_rmse": None,
+                "note": "no row carries a predicted margin for this model"}
+    n = len(pairs)
+    errors = [p - a for p, a in pairs]
+    return {
+        "available": True,
+        "sample_count": n,
+        "margin_mae": round(sum(abs(e) for e in errors) / n, 6),
+        "margin_rmse": round(math.sqrt(sum(e * e for e in errors) / n), 6),
+        "mean_error": round(sum(errors) / n, 6),
+    }
 
 
 def _margin_bias(records: Sequence[dict], model_id: str) -> dict:
@@ -797,7 +833,11 @@ def run_backtest(features_payload: dict, manifest_payload: dict, *,
                  min_validation_rows: int = MIN_VALIDATION_ROWS) -> dict:
     """执行完整回测并返回全部研究产物（纯内存，调用方负责落盘）。"""
     policy = availability_policy or AvailabilityPolicy(mode=MODE_RETROSPECTIVE)
-    model_ids = tuple(model_ids) if model_ids else PROBABILITY_MODELS
+    if not model_ids:
+        ordered = list(PROBABILITY_MODELS)
+        ordered += [m for m in MARGIN_MODELS if m not in ordered]
+        model_ids = tuple(ordered)
+    model_ids = tuple(model_ids)
     for model_id in model_ids:
         if model_id not in MODEL_SPECS:
             raise ResearchError("unknown_model_id", detail=model_id)
