@@ -340,3 +340,70 @@ python -m research.cli backtest \
 `training-manifests.json`、`predictions.json`、`evaluation.json`、
 `uncertainty.json`、`availability-sensitivity.json`、`market-comparison.json`、
 `reproducibility.json`。全部写入 `reports/`，不进入 Git。
+
+---
+
+## 十二、概率校准研究
+
+```bash
+python -m research.cli calibrate \
+  --features reports/<dir>/features.json \
+  --split-manifest reports/<dir>/split-manifest.json \
+  --research-games reports/<dir>/research-games.json \
+  --out reports/<calibration-dir> --repeat 2
+```
+
+### 12.1 OOF 数据从哪来
+
+校准只能在**时间隔离的 out-of-sample 概率**上做。
+
+| 模型类型 | OOF 来源 | 标记 |
+| --- | --- | --- |
+| 有拟合参数（logistic / ridge） | 用先前时间块训练、只预测后续块 | `TRAINED_ON_PRIOR_BLOCKS_ONLY` |
+| 无参数（Elo 概率、生产模型概率） | 预测是特征的确定性函数，从未见过标签 | `PARAMETER_FREE_MODEL_NO_LABEL_EXPOSURE` |
+
+development（861 场）按月切块：首月是 warm-up（无历史 OOF），其余月份产出 OOF，
+每个 OOF 块都记录 `training_cutoff` 与 `training_game_ids_digest`。
+
+### 12.2 校准训练契约
+
+对目标窗口 T，校准器只能使用 `result_available_at < T` 的 OOF 预测。
+首个 OOF 月份没有历史 → `INSUFFICIENT_CALIBRATION_HISTORY`，退回 identity，
+**不**使用 in-sample 数据。
+
+### 12.3 四种方法
+
+| 方法 | 形式 | 参数 |
+| --- | --- | --- |
+| `identity` | 不校准 | — |
+| `platt` | `sigmoid(a·logit(p) + b)` | 牛顿法拟合 a、b |
+| `temperature` | `sigmoid(logit(p)/T)` | log T 上三分搜索 |
+| `isotonic` | 单调阶梯（PAVA） | 需 ≥200 行、≥10 个不同预测值、两类标签 |
+
+概率在 logit 之前夹到 `[1e-6, 1-1e-6]`，裁剪次数计数并报告；输出始终在 `[0,1]`。
+
+### 12.4 方法选择规则（预先声明）
+
+1. pooled Brier **与** LogLoss 都必须优于 identity；
+2. 且改善必须在多数校准窗口内成立；
+3. 满足条件者取 pooled Brier 最低，并列取复杂度更低（temperature < platt < isotonic）；
+4. 无人满足 → 保留 identity。
+
+**ECE 单独改善不足以入选**：只降 ECE 却抬高 Brier/LogLoss 视为没有改善。
+
+### 12.5 诊断指标
+
+- 可靠性分箱：等宽 10 箱 + 等频 5 箱，每箱含样本数、预测均值、实际胜率、
+  Wilson 95% 区间与 `reliable` 标记（≥30 行）。
+- ECE：等宽与等频各一个，附完整分箱明细。
+- Calibration Slope / Intercept：拟合 `y ~ sigmoid(slope·logit(p) + intercept)`，理想 (1, 0)。
+- Brier 分解：Reliability / Resolution / Uncertainty；`use_distinct_values=True` 时恒等式精确，
+  等宽分箱时只近似，残差如实输出。
+- AUC：秩统计，并列按 0.5。
+
+### 12.6 隔离
+
+- 317 场 validation：不参与训练、不参与方法选择；校准器冻结后只做一次
+  `PREVIOUSLY_INSPECTED_VALIDATION_DIAGNOSTIC` 描述性诊断。
+- 296 场 temporal evaluation：不参与训练、选择或排名。
+- 校准器只属于 research 层，**不得**接入生产预测链路。

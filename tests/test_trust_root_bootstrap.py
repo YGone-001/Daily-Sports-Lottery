@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v12-basketball-walk-forward"
+SCOPE_VERSION = "offline-root-pilot-v13-basketball-calibration"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -202,7 +202,10 @@ ALLOWED_PATHS = frozenset((
     "research/models.py",
     "research/backtest.py",
     "tests/test_research_models.py",
-    "tests/test_research_backtest.py"))
+    "tests/test_research_backtest.py",
+    # time-safe probability calibration research
+    "research/calibration.py",
+    "tests/test_research_calibration.py"))
 
 
 @pytest.fixture(scope="session", autouse=True)

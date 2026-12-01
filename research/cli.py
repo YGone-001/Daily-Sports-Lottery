@@ -21,7 +21,18 @@ from typing import Iterable
 from research import RESEARCH_SCHEMA_VERSION, canonical_digest
 from research.availability import MODE_RETROSPECTIVE, MODE_STRICT, AvailabilityPolicy
 from research.availability import MODE_RETROSPECTIVE as _MODE_RETRO, AvailabilityPolicy as _AP
-from research.backtest import run_backtest
+from research.backtest import assign_windows, run_backtest
+from research.calibration import (
+    ALL_METHODS,
+    CALIBRATION_POLICY_VERSION,
+    CALIBRATION_SCHEMA_VERSION,
+    audit_raw_probabilities,
+    build_oof_dataset,
+    evaluate_probabilities,
+    fit_calibrator,
+    paired_day_block_bootstrap,
+    run_calibration_study,
+)
 from research.certified_dataset import build_research_dataset, load_certified_dataset
 from research.models import registry_document
 from research.errors import ResearchError
@@ -300,6 +311,199 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _calibration_report(oof: dict, study: dict, method: str) -> dict:
+    return {
+        "model_id": oof["model_id"],
+        "calibration_schema_version": CALIBRATION_SCHEMA_VERSION,
+        "calibration_policy_version": CALIBRATION_POLICY_VERSION,
+        "oof_row_count": oof["oof_row_count"],
+        "oof_prediction_digest": oof["oof_prediction_digest"],
+        "selected_method": method,
+        "selection": study["selection"],
+        "pooled": study["methods"][method]["pooled"],
+        "windows": study["windows"],
+    }
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    out_root = Path(args.out_root).resolve()
+    out = guard_output_path(Path(args.out), root=out_root)
+
+    features = json.loads(Path(args.features).read_text(encoding="utf-8"))
+    manifest = json.loads(Path(args.split_manifest).read_text(encoding="utf-8"))
+    games = json.loads(Path(args.research_games).read_text(encoding="utf-8"))
+    if args.expect_feature_digest and             features.get("research_feature_dataset_digest") != args.expect_feature_digest:
+        raise ResearchError("feature_dataset_digest_mismatch")
+
+    policy = _AP(mode=_MODE_RETRO, closed_day_block=not args.open_day,
+                 safety_delay_minutes=args.safety_delay_minutes)
+    model_ids = [m.strip() for m in args.models.split(",")] if args.models else \
+        ["elo_probability", "production_margin_1"]
+    methods = [m.strip() for m in args.methods.split(",")] if args.methods else list(ALL_METHODS)
+
+    windows = assign_windows(features["rows"], manifest)
+    validation_rows = windows["validation"]
+    validation_cutoff = min(r["temporal"]["feature_as_of"] for r in validation_rows)
+
+    protocol = {
+        "calibration_schema_version": CALIBRATION_SCHEMA_VERSION,
+        "calibration_policy_version": CALIBRATION_POLICY_VERSION,
+        "availability_policy": policy.describe(),
+        "label_availability_rule": "result_available_at < calibration_training_cutoff",
+        "oof_source": "development blocks only (Phase 8-B frozen split)",
+        "validation_role": "one descriptive diagnostic after the calibrator is frozen",
+        "temporal_evaluation_role": "not used for training, selection or ranking",
+        "methods": methods,
+        "models": model_ids,
+        "feature_dataset_digest": features["research_feature_dataset_digest"],
+        "split_manifest_digest": manifest["split_manifest_digest"],
+        "production_store_write": False,
+        "sports_data_network_requests": 0,
+    }
+    _write_json(out / "calibration-protocol.json", protocol)
+
+    per_model = {}
+    for model_id in model_ids:
+        oof = build_oof_dataset(features["rows"], manifest, model_id=model_id)
+        study = run_calibration_study(oof["oof_rows"], model_id=model_id, methods=methods)
+        selected = study["selection"]["selected_method"]
+
+        # 最终校准器：用全部 development OOF 拟合，截止时间 = validation 起点
+        from research.availability import parse_aware as _parse
+        cutoff = _parse(validation_cutoff)
+        eligible = [r for r in oof["oof_rows"] if _parse(r["result_available_at"]) < cutoff]
+        final_calibrator = fit_calibrator(selected, eligible, training_cutoff=cutoff,
+                                          label_policy=protocol["label_availability_rule"])
+
+        raw_val = [(row["features"].get("elo_home_win_probability"), int(row["labels"]["home_win"]))
+                   for row in validation_rows] if model_id == "elo_probability" else []
+        if model_id == "production_margin_1":
+            from research.models import production_margin_1
+            raw_val = []
+            for row in validation_rows:
+                result = production_margin_1(row)
+                if result is not None:
+                    raw_val.append((result["p_home"], int(row["labels"]["home_win"])))
+
+        calibrated_val = [(final_calibrator.apply(p), y) for p, y in raw_val]
+        diagnostic = {
+            "classification": "PREVIOUSLY_INSPECTED_VALIDATION_DIAGNOSTIC",
+            "used_for_training": False,
+            "used_for_selection": False,
+            "sample_count": len(raw_val),
+            "raw": evaluate_probabilities(raw_val) if raw_val else {"sample_count": 0},
+            "calibrated": evaluate_probabilities(calibrated_val) if calibrated_val else {"sample_count": 0},
+            "final_calibrator": final_calibrator.as_dict(),
+        }
+        diagnostic["bootstrap"] = (
+            paired_day_block_bootstrap(
+                [{"game_id": row["game"]["provider_game_id"],
+                  "beijing_date": row["game"]["beijing_date"], "p": p,
+                  "y": int(row["labels"]["home_win"])}
+                 for row, (p, _) in zip(validation_rows, raw_val)],
+                [{"game_id": row["game"]["provider_game_id"],
+                  "beijing_date": row["game"]["beijing_date"], "p": p,
+                  "y": int(row["labels"]["home_win"])}
+                 for row, (p, _) in zip(validation_rows, calibrated_val)])
+            if raw_val else {})
+
+        per_model[model_id] = {
+            "oof_manifest": {k: v for k, v in oof.items() if k != "oof_rows"},
+            "raw_probability_audit": audit_raw_probabilities(oof["oof_rows"]),
+            "study": study,
+            "final_calibrator": final_calibrator.as_dict(),
+            "validation_diagnostic": diagnostic,
+        }
+        _write_json(out / "oof-calibration-dataset" / f"{model_id}-oof.json", oof)
+        _write_json(out / "calibration-models" / f"{model_id}-calibration.json",
+                    _calibration_report(oof, study, selected))
+
+    _write_json(out / "calibration-models" / "summary.json", per_model)
+
+    sensitivity = None
+    if not args.skip_sensitivity:
+        from research.availability import MODE_RETROSPECTIVE as _M
+        from research.features import build_feature_dataset as _build_features
+
+        variants = [
+            _AP(mode=_M, closed_day_block=True, safety_delay_minutes=1440),
+            _AP(mode=_M, closed_day_block=False, safety_delay_minutes=0),
+        ]
+        variant_reports = []
+        for variant in variants:
+            variant_features = _build_features(games, availability_policy=variant)
+            per_model_variant = {}
+            for model_id in model_ids:
+                oof_v = build_oof_dataset(variant_features["rows"], manifest, model_id=model_id)
+                study_v = run_calibration_study(oof_v["oof_rows"], model_id=model_id, methods=methods)
+                chosen = study_v["selection"]["selected_method"]
+                from research.availability import parse_aware as _p2
+                cutoff_v = _p2(validation_cutoff)
+                eligible_v = [r for r in oof_v["oof_rows"]
+                              if _p2(r["result_available_at"]) < cutoff_v]
+                cal_v = fit_calibrator(chosen, eligible_v, training_cutoff=cutoff_v)
+                per_model_variant[model_id] = {
+                    "selected_method": chosen,
+                    "oof_row_count": oof_v["oof_row_count"],
+                    "oof_prediction_digest": oof_v["oof_prediction_digest"],
+                    "pooled_raw_brier": study_v["methods"]["identity"]["pooled"]["raw"]["brier_score"],
+                    "pooled_calibrated_brier": study_v["methods"][chosen]["pooled"]
+                    ["calibrated"]["brier_score"],
+                    "final_calibrator_parameters": cal_v.parameters,
+                }
+            variant_reports.append({
+                "variant_policy": variant.describe(),
+                "rows_changed_vs_baseline": sum(
+                    1 for a, b in zip(features["rows"], variant_features["rows"])
+                    if a["features"] != b["features"]),
+                "per_model": per_model_variant,
+            })
+        sensitivity = {
+            "baseline_policy": policy.describe(),
+            "variants": variant_reports,
+            "note": ("looser or stricter availability variants are reported for sensitivity only; the "
+                     "baseline policy remains the frozen one and no variant replaces it"),
+        }
+        _write_json(out / "availability-sensitivity.json", sensitivity)
+
+    determinism = {"repeat_runs": 1}
+    if args.repeat > 1:
+        rerun = {}
+        for model_id in model_ids:
+            oof = build_oof_dataset(features["rows"], manifest, model_id=model_id)
+            study = run_calibration_study(oof["oof_rows"], model_id=model_id, methods=methods)
+            rerun[model_id] = {
+                "oof_digest": oof["oof_prediction_digest"],
+                "selection": study["selection"]["selected_method"],
+                "pooled_brier": study["methods"][study["selection"]["selected_method"]]
+                ["pooled"]["calibrated"]["brier_score"],
+            }
+        baseline = {m: {"oof_digest": per_model[m]["oof_manifest"]["oof_prediction_digest"],
+                        "selection": per_model[m]["study"]["selection"]["selected_method"],
+                        "pooled_brier": per_model[m]["study"]["methods"]
+                        [per_model[m]["study"]["selection"]["selected_method"]]
+                        ["pooled"]["calibrated"]["brier_score"]}
+                    for m in model_ids}
+        determinism = {"repeat_runs": args.repeat,
+                       "identical": baseline == rerun,
+                       "baseline": baseline, "rerun": rerun}
+    _write_json(out / "reproducibility.json", determinism)
+
+    print(json.dumps({
+        "output": str(out),
+        "models": {m: {"selected": per_model[m]["study"]["selection"]["selected_method"],
+                       "oof_rows": per_model[m]["oof_manifest"]["oof_row_count"],
+                       "raw_brier": per_model[m]["study"]["methods"]["identity"]["pooled"]
+                       ["raw"]["brier_score"],
+                       "calibrated_brier": per_model[m]["study"]["methods"]
+                       [per_model[m]["study"]["selection"]["selected_method"]]["pooled"]
+                       ["calibrated"]["brier_score"]}
+                   for m in model_ids},
+        "determinism": determinism,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_splits(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.features).read_text(encoding="utf-8"))
     manifest = build_split_manifest(payload["rows"], policy=SplitPolicy(
@@ -392,6 +596,23 @@ def build_parser() -> argparse.ArgumentParser:
     backtest.add_argument("--skip-sensitivity", action="store_true")
     backtest.add_argument("--repeat", type=int, default=1)
     backtest.set_defaults(func=_cmd_backtest)
+
+    calibrate = sub.add_parser("calibrate", help="run the time-safe probability calibration study")
+    calibrate.add_argument("--features", required=True)
+    calibrate.add_argument("--split-manifest", required=True)
+    calibrate.add_argument("--research-games", required=True)
+    calibrate.add_argument("--out", required=True)
+    calibrate.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    calibrate.add_argument("--models", default=None,
+                           help="comma separated calibratable models (default elo_probability,production_margin_1)")
+    calibrate.add_argument("--methods", default=None,
+                           help="comma separated calibration methods (default all)")
+    calibrate.add_argument("--expect-feature-digest", default=None)
+    calibrate.add_argument("--open-day", action="store_true")
+    calibrate.add_argument("--safety-delay-minutes", type=int, default=0)
+    calibrate.add_argument("--repeat", type=int, default=1)
+    calibrate.add_argument("--skip-sensitivity", action="store_true")
+    calibrate.set_defaults(func=_cmd_calibrate)
 
     market = sub.add_parser("market", help="audit historical market mapping readiness")
     market.add_argument("--features", required=True)

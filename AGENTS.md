@@ -1828,6 +1828,35 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
 - **禁止**：随机切分、用未来标签拟合、用测试窗口调参、为提升命中率删减困难样本、
   未经证据支持的 ROI/盈利能力声明。
 
+### 4.53 概率校准研究：OOF 契约、方法选择与原始概率保护
+
+`research/calibration.py` 只回答「已有概率是否可信」，不寻找更高命中率的分类器。
+
+- **原始概率永不覆盖**：校准后概率单独存放，原始值原样保留并单独审计
+  （范围、精确 0/1、重复值、量化网格、logit 裁剪次数）。不得为了指标好看而平滑、
+  隐藏或删除异常概率。
+- **OOF 定义必须说清楚**：对**有拟合参数**的模型，OOF 必须来自没见过目标标签的训练窗口；
+  对**无参数**模型（Elo 概率、生产模型概率），预测是特征的确定性函数、从未见过标签，
+  因此天然 out-of-sample。这一区别必须写进产物（`oof_basis`），不得含糊。
+- **校准器只看过去**：训练样本准入条件是
+  `result_available_at < calibration_training_cutoff`，且被评价窗口自身的标签绝不参与拟合。
+  首个 OOF 月份没有历史时标记 `INSUFFICIENT_CALIBRATION_HISTORY` 并退回 identity，
+  **不得**改用 in-sample 数据凑出校准结果。
+- **validation 与 2026–27 双重隔离**：317 场 validation 不参与校准器训练，也不参与方法选择；
+  296 场 temporal evaluation 同样不参与。校准器冻结后对 validation 只做**一次**描述性诊断，
+  标记 `PREVIOUSLY_INSPECTED_VALIDATION_DIAGNOSTIC`，且不得据此回头改校准器。
+- **方法选择不看单一指标**：入选条件是 pooled Brier **与** LogLoss 同时改善，
+  且在多数校准窗口内稳定；并列时取复杂度更低者。**ECE 单独改善不足以入选**——
+  只降 ECE 却抬高 Brier/LogLoss 的方案视为没有改善。
+- **样本不足即阻断**：Isotonic 需要 ≥200 行、≥10 个不同预测值且两类标签齐备，
+  否则返回 `INSUFFICIENT_EVIDENCE`；不得用训练集上的低 ECE 作为启用理由。
+- **区分校准与区分能力**：Brier 分解必须同时报告 Reliability 与 Resolution，
+  并说明等宽分箱下恒等式只是近似（残差如实输出）；改善校准不等于改善排序能力。
+- **不确定性按比赛日分块**：原始与校准后概率必须**配对**重采样，输出 Brier/LogLoss
+  差值区间；不得把同日多场比赛当独立样本。
+- **校准器只属于 research 层**：不得接入生产预测链路，不得修改生产模型概率输出，
+  不得写入任何生产存储。
+
 ---
 
 ## 五、本地报告与交付顺序
