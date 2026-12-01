@@ -20,7 +20,10 @@ from typing import Iterable
 
 from research import RESEARCH_SCHEMA_VERSION, canonical_digest
 from research.availability import MODE_RETROSPECTIVE, MODE_STRICT, AvailabilityPolicy
+from research.availability import MODE_RETROSPECTIVE as _MODE_RETRO, AvailabilityPolicy as _AP
+from research.backtest import run_backtest
 from research.certified_dataset import build_research_dataset, load_certified_dataset
+from research.models import registry_document
 from research.errors import ResearchError
 from research.features import build_feature_dataset, feature_schema_document
 from research.market_readiness import audit_market_mapping
@@ -190,6 +193,113 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    out_root = Path(args.out_root).resolve()
+    out = guard_output_path(Path(args.out), root=out_root)
+
+    features = json.loads(Path(args.features).read_text(encoding="utf-8"))
+    manifest = json.loads(Path(args.split_manifest).read_text(encoding="utf-8"))
+    games = json.loads(Path(args.research_games).read_text(encoding="utf-8"))
+
+    if args.expect_feature_digest:
+        if features.get("research_feature_dataset_digest") != args.expect_feature_digest:
+            raise ResearchError("feature_dataset_digest_mismatch",
+                                detail=str(features.get("research_feature_dataset_digest")))
+    if features.get("row_count") != manifest.get("row_count"):
+        raise ResearchError("feature_rows_do_not_match_split_manifest",
+                            detail=f"{features.get('row_count')} != {manifest.get('row_count')}")
+
+    policy = _AP(mode=_MODE_RETRO, closed_day_block=not args.open_day,
+                 safety_delay_minutes=args.safety_delay_minutes)
+    variants = []
+    if not args.skip_sensitivity:
+        variants = [
+            # 更严格的假设：封闭日 + 一整天安全延迟
+            _AP(mode=_MODE_RETRO, closed_day_block=True, safety_delay_minutes=1440),
+            # 温和延迟：仍被封闭日边界支配，用于证明结果不依赖该参数
+            _AP(mode=_MODE_RETRO, closed_day_block=True, safety_delay_minutes=120),
+            # 更宽松的假设：取消封闭日
+            _AP(mode=_MODE_RETRO, closed_day_block=False, safety_delay_minutes=0),
+        ]
+
+    model_ids = [m.strip() for m in args.models.split(",")] if args.models else None
+    grid = tuple(float(x) for x in args.lambda_grid.split(",")) if args.lambda_grid else None
+
+    result = run_backtest(
+        features, manifest, games=games, availability_policy=policy,
+        model_ids=model_ids, lambda_grid=grid or (0.1, 1.0, 10.0),
+        odds_store=args.odds_store, sensitivity_variants=variants)
+
+    determinism = {"repeat_runs": 1, "digests": [result["common_cohort"]["common_rows"]]}
+    if args.repeat > 1:
+        rerun = run_backtest(
+            features, manifest, games=games, availability_policy=policy,
+            model_ids=model_ids, lambda_grid=grid or (0.1, 1.0, 10.0),
+            odds_store=args.odds_store, sensitivity_variants=variants)
+        determinism = {
+            "repeat_runs": args.repeat,
+            "records_digest_identical": (canonical_digest(rerun["records"])
+                                         == canonical_digest(result["records"])),
+            "metrics_digest_identical": (canonical_digest(rerun["validation_metrics"])
+                                         == canonical_digest(result["validation_metrics"])),
+            "fitted_parameters_identical": (canonical_digest(rerun["training"]["fitted_parameters"])
+                                            == canonical_digest(result["training"]["fitted_parameters"])),
+        }
+        determinism["all_identical"] = all(
+            determinism[k] for k in ("records_digest_identical", "metrics_digest_identical",
+                                     "fitted_parameters_identical"))
+
+    records = result.pop("records")
+    _write_json(out / "backtest-manifest.json", {
+        "backtest_kind": result["backtest_kind"],
+        "research_schema_version": result["research_schema_version"],
+        "feature_policy_version": result["feature_policy_version"],
+        "availability_policy_version": result["availability_policy_version"],
+        "availability_policy": result["availability_policy"],
+        "feature_dataset_digest": result["feature_dataset_digest"],
+        "split_manifest_digest": result["split_manifest_digest"],
+        "windows": result["windows"],
+        "model_ids": result["model_ids"],
+        "temporal_evaluation_window_classification": result["temporal_evaluation_window_classification"],
+        "untouched_holdout_available": result["untouched_holdout_available"],
+        "temporal_evaluation_rows_used_for_training": 0,
+        "temporal_evaluation_rows_used_for_selection": 0,
+        "direction_rule": result["direction_rule"],
+        "window_comparability": result["window_comparability"],
+        "production_store_write": False,
+        "sports_data_network_requests": 0,
+    })
+    _write_json(out / "model-registry.json", registry_document())
+    _write_json(out / "fold-manifests.json", result["temporal_stability"])
+    _write_json(out / "training-manifests.json", {
+        "regularization_selection": result["regularization_selection"],
+        "selected_lambda_logistic": result["selected_lambda_logistic"],
+        "selected_lambda_ridge": result["selected_lambda_ridge"],
+        "training": result["training"],
+    })
+    _write_json(out / "predictions.json", records)
+    _write_json(out / "evaluation.json", {
+        "validation_metrics": result["validation_metrics"],
+        "common_cohort": result["common_cohort"],
+        "margin_diagnostics": result["margin_diagnostics"],
+        "production_probability_quantisation": result["production_probability_quantisation"],
+        "grouped_analysis": result["grouped_analysis"],
+    })
+    _write_json(out / "uncertainty.json", result["uncertainty"])
+    _write_json(out / "availability-sensitivity.json", result["availability_sensitivity"] or {})
+    if result["market_comparison"] is not None:
+        _write_json(out / "market-comparison.json", result["market_comparison"])
+    _write_json(out / "reproducibility.json", determinism)
+
+    print(json.dumps({
+        "output": str(out),
+        "folds": result["temporal_stability"]["fold_count"],
+        "common_rows": result["common_cohort"]["common_rows"],
+        "determinism": determinism,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_splits(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.features).read_text(encoding="utf-8"))
     manifest = build_split_manifest(payload["rows"], policy=SplitPolicy(
@@ -262,6 +372,26 @@ def build_parser() -> argparse.ArgumentParser:
     splits.add_argument("--embargo-days", type=int, default=7)
     splits.add_argument("--warmup-games", type=int, default=100)
     splits.set_defaults(func=_cmd_splits)
+
+    backtest = sub.add_parser("backtest", help="run the chronological walk-forward backtest")
+    backtest.add_argument("--features", required=True,
+                          help="research feature dataset produced by the build subcommand")
+    backtest.add_argument("--split-manifest", required=True)
+    backtest.add_argument("--research-games", required=True,
+                          help="normalized research games (needed for availability sensitivity)")
+    backtest.add_argument("--out", required=True)
+    backtest.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    backtest.add_argument("--models", default=None,
+                          help="comma separated model ids; defaults to every probability model")
+    backtest.add_argument("--lambda-grid", default=None, help="comma separated regularization grid")
+    backtest.add_argument("--odds-store", default=None,
+                          help="optional read-only odds store for the market comparison")
+    backtest.add_argument("--expect-feature-digest", default=None)
+    backtest.add_argument("--open-day", action="store_true")
+    backtest.add_argument("--safety-delay-minutes", type=int, default=0)
+    backtest.add_argument("--skip-sensitivity", action="store_true")
+    backtest.add_argument("--repeat", type=int, default=1)
+    backtest.set_defaults(func=_cmd_backtest)
 
     market = sub.add_parser("market", help="audit historical market mapping readiness")
     market.add_argument("--features", required=True)

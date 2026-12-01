@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v11-basketball-research-foundation"
+SCOPE_VERSION = "offline-root-pilot-v12-basketball-walk-forward"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -197,7 +197,12 @@ ALLOWED_PATHS = frozenset((
     "tests/test_research_features.py",
     "tests/test_research_splits_isolation.py",
     "tests/test_nba_certification_semantics.py",
-    "docs/basketball-research-foundation.md"))
+    "docs/basketball-research-foundation.md",
+    # chronological walk-forward backtesting and candidate models
+    "research/models.py",
+    "research/backtest.py",
+    "tests/test_research_models.py",
+    "tests/test_research_backtest.py"))
 
 
 @pytest.fixture(scope="session", autouse=True)

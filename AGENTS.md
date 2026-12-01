@@ -1786,6 +1786,48 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
   `regular_season_games`、内嵌 `dataset` 的语义与取值不得改变；
   任何真实认证产物、计划哈希与原始响应**不得**修改，重放只能写入新的本地研究目录。
 
+### 4.52 篮球 Walk-Forward 回测：训练/评价隔离与候选模型选择
+
+`research/backtest.py` + `research/models.py` 构成滚动回测体系。核心约束：
+
+- **冻结切分不得调整**：必须复现 Phase 8-A 的 development / embargo / validation /
+  temporal_evaluation，并逐窗口核对 `provider_game_ids_digest`；不符即 fail closed。
+  不得因为回测结果不理想而改动切分、把 embargo 并入训练或验证。
+- **训练标签按可用时间准入**：训练样本的条件是
+  `result_available_at < training_cutoff`，**不是** `scheduled_start_utc < cutoff`。
+  只用开赛时间判断会让「当时还没打完」的比赛进入训练集。
+- **验证窗口一次性使用**：317 场 validation 只做一次预先声明的候选比较；
+  不得在看到结果后反复改特征/超参数再把同一窗口称为独立测试。
+  若发生基于 validation 的选择，必须在报告中披露选择偏差。
+- **2026–27 的 296 场受保护**：不参与训练、特征筛选、超参数搜索或排行榜。
+  允许在**参数已冻结**的前提下为市场对照生成预测，但必须标注
+  `MARKET_REFERENCE_ONLY_NOT_FOR_SELECTION`，且
+  `temporal_evaluation_rows_used_for_training / used_for_selection` 必须为 0。
+  该窗口已被 7-E / 8-A 观察，**不得**再称为 untouched holdout。
+- **超参数只在 development 内部选**：正则化强度由 development 内部 folds 的验证块决定，
+  validation 不参与；选择过程与最终取值必须写进产物。
+- **标准化只在训练行上拟合**：均值/方差不得使用验证行；缺失值用训练行均值填补并计数。
+- **模型注册表**：每个候选必须声明 model_id / model_version / prediction_task /
+  required_features / target_definition / training_policy / probability_output /
+  margin_output / missing_feature_policy / applicable_sample_scope。
+  不得因为输入字段不同而暗中改变评价样本。
+- **样本一致性**：先报各模型覆盖率，再在共同 cohort 上比较；
+  不得用不同样本量的指标直接判优劣。共同 cohort 之外的适用范围指标单独保留。
+- **不确定性按比赛日分块**：自助法以北京比赛日为重采样单位，
+  不得把同日相关比赛当独立样本而夸大显著性；样本不足时明确标注。
+- **方向规则**：`p_home > 0.5` 判主胜。恒为 0.5 的模型没有方向（永远落到客胜），
+  其 accuracy 仅供参考，不得据此评价模型能力。
+- **窗口难度必须先说明**：验证窗口与内部 folds 的平均实力差距/主胜率/样本量若差异明显
+  （`window_comparability.difficulty_comparable = false`），验证窗口的命中率
+  **不得**当作模型的普遍表现。
+- **生产模型只读**：`basketball-margin-1` 通过 `predict_basketball` 只读调用，
+  不修改参数、不写生产快照/结算/评估行、不晋升。其概率是**整数百分比**，
+  分辨率为 0.01 且可能恰为 0/1，量化误差作为模型属性如实记录，不得额外平滑美化。
+- **研究预测 ≠ 生产预测**：研究预测记录带 `evaluation_scope`，
+  永不写入 `data/evaluation_rows.json`，也不得描述为真实历史生产预测成绩。
+- **禁止**：随机切分、用未来标签拟合、用测试窗口调参、为提升命中率删减困难样本、
+  未经证据支持的 ROI/盈利能力声明。
+
 ---
 
 ## 五、本地报告与交付顺序

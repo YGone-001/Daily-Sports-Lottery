@@ -274,3 +274,69 @@ python -m research.cli market --features reports/<local-dir>/features.json \
 | `tests/test_nba_certification_semantics.py` | IST 空分区语义、分区状态、截止后计数口径 |
 
 测试只用合成夹具，不依赖本机 `reports/` 真实证据，Windows 与 Ubuntu 均可运行。
+
+---
+
+## 十一、Walk-Forward 回测与候选模型
+
+```bash
+python -m research.cli backtest \
+  --features reports/<dir>/features.json \
+  --split-manifest reports/<dir>/split-manifest.json \
+  --research-games reports/<dir>/research-games.json \
+  --out reports/<backtest-dir> --repeat 2
+```
+
+### 11.1 协议
+
+1. 复现冻结切分并逐窗口核对 `provider_game_ids_digest`（不符即拒绝）。
+2. development 内按**北京日历月**建立 expanding-window folds；
+   fold 数量由真实日期分布决定（训练/验证都需达到最小规模），不预设固定值。
+3. 训练样本准入条件是 `result_available_at < training_cutoff`。
+4. validation 只做一次预先声明的候选比较；模型参数在此之后冻结。
+5. 2026–27 的 296 场不参与训练、筛选或选择。
+
+### 11.2 候选模型
+
+| model_id | 任务 | 训练 | 说明 |
+| --- | --- | --- | --- |
+| `constant_half` | 主胜概率 | 无 | 无信息参考；0.5 无方向 |
+| `historical_home_rate` | 主胜概率 | 训练窗主胜率 | 只用当前训练窗口 |
+| `elo_probability` | 主胜概率 | 无 | 文档化 Elo 映射（+50 Elo / 400 logistic） |
+| `production_margin_1` | 主胜概率 + 分差 | 无 | 只读调用 `basketball-margin-1`，整数百分比 |
+| `logistic_elo_form` | 主胜概率 | L2 logistic（IRLS） | 纯 Python，训练集标准化 |
+| `ridge_margin` | 主队净胜分 | L2 线性回归 | 纯 Python，正规方程 |
+
+`logistic_elo_form` / `ridge_margin` 不引入任何新依赖：线性代数在
+`research/models.py` 内以高斯消元实现，规模 ≤ 16×16。
+
+### 11.3 生产模型的审计结论
+
+`models/basketball_model.py::predict_basketball` 是**纯确定性函数**：
+不训练、不拟合、不依赖赔率即可给出胜负概率。
+
+- 概率：`p_home = 1 - Φ(0, margin, 11.5·√2)`，`margin = elo_diff/200·10 + 2.5`；
+- 输出 `model_probabilities` 为**整数百分比**（分辨率 0.01，可能恰为 0/100）；
+- 分差输出为 `basketball.spread`（主队视角，负值表示主队让分）；
+- 与研究层 `elo_probability` 共享 Elo 输入但**概率映射不同**，是两个模型。
+
+### 11.4 评价与不确定性
+
+- 指标复用 `research.metrics.evaluate_predictions`（委托 `utils.nba_model_evaluation`）。
+- 先报覆盖率，再在共同 cohort 上比较。
+- 自助法以北京比赛日为分块单位，输出 accuracy / Brier / LogLoss 的 95% 区间，
+  以及各模型相对参照模型的**配对**差值区间。
+- 分组分析只对单一模型进行，避免多模型混桶重复计数。
+
+### 11.5 窗口可比性
+
+验证窗口若与 development 在平均实力差距、主胜率或历史样本量上差异明显，
+必须在报告中先说明，再讨论命中率。`window_comparability.difficulty_comparable`
+为 `false` 时，验证窗口的命中率不得作为模型的普遍表现。
+
+### 11.6 产物
+
+`backtest-manifest.json`、`model-registry.json`、`fold-manifests.json`、
+`training-manifests.json`、`predictions.json`、`evaluation.json`、
+`uncertainty.json`、`availability-sensitivity.json`、`market-comparison.json`、
+`reproducibility.json`。全部写入 `reports/`，不进入 Git。
