@@ -1857,6 +1857,45 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
 - **校准器只属于 research 层**：不得接入生产预测链路，不得修改生产模型概率输出，
   不得写入任何生产存储。
 
+### 4.54 前瞻影子预测：不可变账本、赛前窗口与结果分离
+
+`research/shadow.py`（纯逻辑）+ `tools/nba_shadow_live.py`（只读网络层）构成前瞻影子体系。
+核心契约是**先预测、先冻结、后比赛、再记录结果、最后评价**。
+
+- **默认全关**：`SHADOW_CAPTURE_ENABLED=false`、`LIVE_NETWORK_ENABLED=false`、
+  `SCHEDULER_ENABLED=false`、`PRODUCTION_WRITE_ENABLED=false`、`MODEL_PROMOTION_ENABLED=false`。
+  真实采集必须**同时**满足 `DSL_SHADOW_LIVE_CAPTURE=1` 与命令行 `--authorize-live-capture`，
+  缺一即返回 `DISABLED_NOT_AUTHORIZED` 且**零网络请求**。
+- **网络只存在于 `tools/`**：`research/` 保持「不导入 HTTP 客户端」的既有不变量，
+  赛程与单场比分获取集中在 `tools/nba_shadow_live.py`，只调用只读端点，
+  `allow_redirects=False`、不自动重试、失败即返回原因。
+- **赛前窗口冻结**：`capture_policy_id` 固定为 `pregame-t90-w15-lead30`，
+  窗口是 `[scheduled_start − 105min, scheduled_start − 30min]`。
+  开赛后才采集一律 `BLOCKED_TEMPORAL_INTEGRITY`；早于窗口 `OUTSIDE_CAPTURE_WINDOW_EARLY`；
+  两者都只记录尝试，**不写预测**。任何 policy 变更必须换 id 并另建 cohort。
+- **不可回填**：错过窗口记 `MISSED_CAPTURE_WINDOW` / 阻断原因，**绝不**赛后补录、
+  **绝不**用开赛后特征重算、**绝不**删掉漏采记录来掩盖覆盖率。
+- **不可变账本**：SQLite append-only；`predictions` 与 `outcomes` 各有
+  `BEFORE UPDATE/DELETE` 触发器，任何修改直接 `RAISE(ABORT)`。
+  唯一键 `(game_id, model_id, model_version, capture_policy_id)`；重复采集必须幂等，
+  内容不同时**保留原始记录**并写 `DUPLICATE_CAPTURE_CONFLICT` 事件，绝不覆盖。
+- **结果与预测分离**：只有 `status_state=final` 且比分合法（非负、主客不同）才追加结果；
+  同一比赛的不同结果按 `result_version` 递增追加并记 `RESULT_REVISED`，旧版本保留。
+  延期/取消/未完成只记事件，不进入评价。
+- **模型版本冻结**：每次预测记录 `model_code_sha`（模型相关源文件摘要）、
+  `model_config_digest`（Elo 参数 + 生产模型配置）、`feature_schema_version`、
+  `feature_digest`、`capture_policy_digest`。代码或参数变化必须换版本、另建 cohort，
+  不得无标识混跑；同一模型同场比赛出现多版本会被 `shadow-audit` 标出。
+- **存储隔离**：账本位于 `var/research-shadow/shadow.sqlite3`（`.gitignore` 已排除 `var/`），
+  与 `data/`、`reports/` 都分离。`ShadowLedger` 拒绝写入 `data/` 与 `reports/` 下的路径；
+  清理报告不会删除长期影子数据，影子数据也绝不进入 Git。
+- **评价门槛预先冻结**：初步正式评价需 ≥300 场且 ≥40 个比赛日；
+  更强时间稳定性需 ≥500 场、≥60 个比赛日、≥3 个时间窗口。
+  未达标一律 `INSUFFICIENT_PROSPECTIVE_EVIDENCE`，**不得**降低门槛凑 ACCEPTED。
+  达到门槛也不等于具备晋升资格。
+- **不得**把 Phase 8-B/8-C 已观察的 317 场 validation 或 296 场 temporal evaluation
+  当作前瞻样本；前瞻样本只能来自本阶段授权启用之后新采集的比赛。
+
 ---
 
 ## 五、本地报告与交付顺序

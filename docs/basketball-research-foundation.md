@@ -407,3 +407,91 @@ development（861 场）按月切块：首月是 warm-up（无历史 OOF），�
   `PREVIOUSLY_INSPECTED_VALIDATION_DIAGNOSTIC` 描述性诊断。
 - 296 场 temporal evaluation：不参与训练、选择或排名。
 - 校准器只属于 research 层，**不得**接入生产预测链路。
+
+---
+
+## 十三、前瞻影子预测与不可变账本
+
+### 13.1 一句话契约
+
+**先预测、先冻结、后比赛、再记录结果、最后评价。**
+
+历史回测（Phase 8-B/8-C）只能回答"过去发生了什么"，不能证明模型在真实赛前可用信息下
+能否稳定工作。前瞻影子评价用**当次真实赛前数据**生成预测、冻结、等比赛结束后再评价。
+
+### 13.2 模块分工
+
+| 模块 | 职责 | 是否联网 |
+| --- | --- | --- |
+| `research/shadow.py` | 采集策略、模型冻结、账本、结果追加、评价 | **否** |
+| `tools/nba_shadow_live.py` | 只读赛程与单场比分获取 | 是（默认关闭） |
+| `research/cli.py` | `shadow-*` 子命令 | 通过上面的工具层 |
+
+`research/` 不导入任何 HTTP 客户端，这条不变量由测试守护。
+
+### 13.3 采集策略（冻结）
+
+```text
+capture_policy_id = pregame-t90-w15-lead30
+window = [scheduled_start - 105min, scheduled_start - 30min]
+batch_cadence = 15min
+timezone = Asia/Shanghai
+```
+
+| 情形 | 状态 | 是否写预测 |
+| --- | --- | --- |
+| 窗口内 | `VALID_PREGAME_CAPTURE` | 是 |
+| 早于窗口 | `OUTSIDE_CAPTURE_WINDOW_EARLY` | 否 |
+| 进入 30 分钟缓冲或在开赛后 | `BLOCKED_TEMPORAL_INTEGRITY` | 否 |
+| 提供方报延期/取消 | `POSTPONED` / `CANCELLED` | 否 |
+| 无开赛时间 | `NOT_SCHEDULED` | 否 |
+
+错过窗口只记录，**永不回填**。
+
+### 13.4 账本
+
+```text
+var/research-shadow/shadow.sqlite3     # 与 data/ 和 reports/ 都分离
+├── predictions      append-only，唯一键 (game_id, model_id, model_version, policy_id)
+├── outcomes         append-only，按 result_version 递增
+├── capture_attempts 每次尝试（含阻断与漏采）
+└── ledger_events    冲突、结果修订等审计事件
+```
+
+`predictions` 与 `outcomes` 都带 `BEFORE UPDATE/DELETE` 触发器，直接 `RAISE(ABORT)`。
+
+### 13.5 每条预测记录的关键字段
+
+`capture_id`、`game_id`、`provider_game_id`、`season`、`home/away_team_id`、
+`home_code/away_code`、`scheduled_start_at`、`capture_window_start`、
+`prediction_cutoff_at`、`captured_at`、`prediction_generated_at`、
+`model_id/model_version/model_code_sha/model_config_digest`、
+`feature_schema_version/feature_digest/input_snapshot_digest/source_provenance_digest`、
+`capture_policy_id/capture_policy_digest`、`elo_home/elo_away/elo_difference`、
+`raw_home_win_probability`、`raw_away_win_probability`、`predicted_winner`、
+`predicted_margin`、`production_probability_percent`（生产模型原始整数百分比）、
+`calibration_method`（固定 `identity`）、`prediction_status`、`payload_json`。
+
+### 13.6 命令行
+
+```bash
+python -m research.cli shadow-status   [--ledger PATH]
+python -m research.cli shadow-audit    [--out reports/<dir>/audit.json]
+python -m research.cli shadow-capture  --observations obs.json --features games.json \
+                                       --captured-at 2026-12-05T22:25:00+08:00 [--dry-run]
+python -m research.cli shadow-reconcile --results results.json --retrieved-at ...
+python -m research.cli shadow-evaluate  [--out reports/<dir>/eval.json]
+python -m research.cli shadow-export    --out reports/<dir>/export.json
+```
+
+真实采集需**同时**设置 `DSL_SHADOW_LIVE_CAPTURE=1` 并传 `--live --authorize-live-capture`，
+否则返回 `DISABLED_NOT_AUTHORIZED` 且零网络请求。
+
+### 13.7 评价门槛（冻结）
+
+| 级别 | 条件 |
+| --- | --- |
+| 初步正式评价 | ≥300 场、≥40 个比赛日 |
+| 更强时间稳定性 | ≥500 场、≥60 个比赛日、≥3 个时间窗口 |
+
+未达标 → `INSUFFICIENT_PROSPECTIVE_EVIDENCE`。达标也不等于可晋升。

@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v13-basketball-calibration"
+SCOPE_VERSION = "offline-root-pilot-v14-basketball-prospective-shadow"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -205,7 +205,12 @@ ALLOWED_PATHS = frozenset((
     "tests/test_research_backtest.py",
     # time-safe probability calibration research
     "research/calibration.py",
-    "tests/test_research_calibration.py"))
+    "tests/test_research_calibration.py",
+    # prospective shadow capture and immutable prediction ledger
+    "research/shadow.py",
+    "tools/nba_shadow_live.py",
+    "tests/test_research_shadow.py",
+    ".gitignore"))
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -22,6 +22,15 @@ from research import RESEARCH_SCHEMA_VERSION, canonical_digest
 from research.availability import MODE_RETROSPECTIVE, MODE_STRICT, AvailabilityPolicy
 from research.availability import MODE_RETROSPECTIVE as _MODE_RETRO, AvailabilityPolicy as _AP
 from research.backtest import assign_windows, run_backtest
+from research.shadow import (
+    DEFAULT_LEDGER_PATH,
+    ShadowLedger,
+    capture_cycle,
+    capture_policy,
+    evaluate_shadow,
+    model_freeze,
+    reconcile_outcomes,
+)
 from research.calibration import (
     ALL_METHODS,
     CALIBRATION_POLICY_VERSION,
@@ -504,6 +513,186 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ledger(args: argparse.Namespace) -> ShadowLedger:
+    return ShadowLedger(args.ledger or DEFAULT_LEDGER_PATH)
+
+
+def _cmd_shadow_status(args: argparse.Namespace) -> int:
+    ledger = _ledger(args)
+    try:
+        payload = {"status": ledger.status(), "audit": ledger.audit(),
+                   "capture_policy": capture_policy(), "model_freeze": model_freeze()}
+    finally:
+        ledger.close()
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_audit(args: argparse.Namespace) -> int:
+    ledger = _ledger(args)
+    try:
+        audit = ledger.audit()
+        status = ledger.status()
+    finally:
+        ledger.close()
+    payload = {"audit": audit, "status": status}
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if audit["PASS"] else 2
+
+
+def _cmd_shadow_export(args: argparse.Namespace) -> int:
+    out = guard_output_path(Path(args.out), root=Path(args.out_root))
+    ledger = _ledger(args)
+    try:
+        payload = ledger.export()
+    finally:
+        ledger.close()
+    _write_json(out, payload)
+    print(json.dumps({"exported": str(out), "predictions": len(payload["predictions"]),
+                      "outcomes": len(payload["outcomes"])}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_capture(args: argparse.Namespace) -> int:
+    observations: list[dict] = []
+    network_requests = 0
+    if args.live:
+        from tools.nba_shadow_live import fetch_schedule
+
+        result = fetch_schedule(dates=args.dates or [], authorize=args.authorize_live_capture,
+                                timeout=args.timeout, max_requests=args.max_requests)
+        if result["status"] != "ACTIVE":
+            print(json.dumps({"status": result["status"], "reason": result.get("reason"),
+                              "authorization": result["authorization"],
+                              "network_requests": result.get("network_requests", 0)},
+                             ensure_ascii=False, indent=2))
+            return 2
+        observations = result["observations"]
+        network_requests = result["network_requests"]
+    else:
+        if not args.observations:
+            raise ResearchError("observations_required_without_live_mode")
+        observations = json.loads(Path(args.observations).read_text(encoding="utf-8"))
+        if isinstance(observations, dict):
+            observations = observations.get("observations", [])
+
+    from research.availability import parse_aware as _parse
+    captured_at = _parse(args.captured_at) if args.captured_at else None
+    if captured_at is None:
+        raise ResearchError("captured_at_required", detail="ISO-8601 with offset")
+    history = []
+    if args.features:
+        history = json.loads(Path(args.features).read_text(encoding="utf-8"))
+
+    if args.dry_run:
+        policy = capture_policy()
+        from research.shadow import decide_window
+        preview = []
+        for observation in observations:
+            decision = decide_window(observation.get("scheduled_start_utc"), captured_at, policy)
+            preview.append({"game_id": observation.get("provider_game_id"),
+                            **decision.as_dict()})
+        print(json.dumps({"dry_run": True, "captured_at": captured_at.isoformat(),
+                          "observations": len(observations), "decisions": preview,
+                          "network_requests": network_requests},
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    ledger = _ledger(args)
+    try:
+        summary = capture_cycle(ledger, observations=observations, history=history,
+                                captured_at=captured_at)
+        status = ledger.status()
+    finally:
+        ledger.close()
+    summary["network_requests"] = network_requests
+    summary["ledger_status"] = status
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), summary)
+    print(json.dumps({k: summary[k] for k in
+                      ("captured_at", "observations", "outcome_counts", "network_requests")},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_reconcile(args: argparse.Namespace) -> int:
+    results: list[dict] = []
+    network_requests = 0
+    ledger = _ledger(args)
+    try:
+        if args.live:
+            from tools.nba_shadow_live import fetch_result
+
+            pending = [row for row in ledger.predictions()
+                       if row["model_id"] == "elo_probability"]
+            seen: set[str] = set()
+            for row in pending:
+                game_id = row["game_id"]
+                if game_id in seen:
+                    continue
+                seen.add(game_id)
+                fetched = fetch_result(provider_game_id=game_id,
+                                       authorize=args.authorize_live_capture,
+                                       timeout=args.timeout)
+                network_requests += fetched.get("network_requests", 0)
+                if fetched["status"] != "ACTIVE":
+                    if network_requests == 0:
+                        print(json.dumps({"status": fetched["status"],
+                                          "reason": fetched.get("reason"),
+                                          "authorization": fetched["authorization"]},
+                                         ensure_ascii=False, indent=2))
+                        return 2
+                    continue
+                results.append(fetched["game"])
+        else:
+            if not args.results:
+                raise ResearchError("results_required_without_live_mode")
+            results = json.loads(Path(args.results).read_text(encoding="utf-8"))
+            if isinstance(results, dict):
+                results = results.get("results", [])
+
+        from research.availability import parse_aware as _parse
+        retrieved_at = _parse(args.retrieved_at) if args.retrieved_at else None
+        if retrieved_at is None:
+            raise ResearchError("retrieved_at_required", detail="ISO-8601 with offset")
+        summary = reconcile_outcomes(ledger, results=results, retrieved_at=retrieved_at)
+        status = ledger.status()
+    finally:
+        ledger.close()
+    summary["network_requests"] = network_requests
+    summary["ledger_status"] = status
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), summary)
+    print(json.dumps({k: summary[k] for k in
+                      ("retrieved_at", "appended", "skipped", "rejected",
+                       "final_outcomes_in_ledger", "network_requests")},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_evaluate(args: argparse.Namespace) -> int:
+    ledger = _ledger(args)
+    try:
+        report = evaluate_shadow(ledger, bootstrap_iterations=args.bootstrap_iterations,
+                                 seed=args.seed)
+        report["ledger_status"] = ledger.status()
+    finally:
+        ledger.close()
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), report)
+    print(json.dumps({k: report[k] for k in
+                      ("completed_games_in_ledger", "common_cohort_games",
+                       "distinct_game_days", "PRELIMINARY_EVALUATION_STATUS",
+                       "TEMPORAL_STABILITY_STATUS")}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_splits(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.features).read_text(encoding="utf-8"))
     manifest = build_split_manifest(payload["rows"], policy=SplitPolicy(
@@ -613,6 +802,59 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--repeat", type=int, default=1)
     calibrate.add_argument("--skip-sensitivity", action="store_true")
     calibrate.set_defaults(func=_cmd_calibrate)
+
+    def _shadow_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--ledger", default=None,
+                       help="shadow ledger path (default var/research-shadow/shadow.sqlite3)")
+        p.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+
+    shadow_status = sub.add_parser("shadow-status", help="show shadow ledger status and audit")
+    _shadow_common(shadow_status)
+    shadow_status.set_defaults(func=_cmd_shadow_status)
+
+    shadow_audit = sub.add_parser("shadow-audit", help="run the ledger integrity audit")
+    _shadow_common(shadow_audit)
+    shadow_audit.add_argument("--out", default=None)
+    shadow_audit.set_defaults(func=_cmd_shadow_audit)
+
+    shadow_export = sub.add_parser("shadow-export", help="export the ledger as JSON")
+    _shadow_common(shadow_export)
+    shadow_export.add_argument("--out", required=True)
+    shadow_export.set_defaults(func=_cmd_shadow_export)
+
+    shadow_capture = sub.add_parser("shadow-capture", help="capture pregame shadow predictions")
+    _shadow_common(shadow_capture)
+    shadow_capture.add_argument("--observations", default=None,
+                                help="JSON file with schedule observations (offline mode)")
+    shadow_capture.add_argument("--features", default=None,
+                                help="certified research games used as Elo history")
+    shadow_capture.add_argument("--captured-at", default=None, help="ISO-8601 capture timestamp")
+    shadow_capture.add_argument("--live", action="store_true")
+    shadow_capture.add_argument("--authorize-live-capture", action="store_true")
+    shadow_capture.add_argument("--dates", action="append", default=None)
+    shadow_capture.add_argument("--timeout", type=float, default=15.0)
+    shadow_capture.add_argument("--max-requests", type=int, default=6)
+    shadow_capture.add_argument("--dry-run", action="store_true")
+    shadow_capture.add_argument("--out", default=None)
+    shadow_capture.set_defaults(func=_cmd_shadow_capture)
+
+    shadow_reconcile = sub.add_parser("shadow-reconcile", help="append confirmed final results")
+    _shadow_common(shadow_reconcile)
+    shadow_reconcile.add_argument("--results", default=None,
+                                  help="JSON file with result records (offline mode)")
+    shadow_reconcile.add_argument("--retrieved-at", default=None)
+    shadow_reconcile.add_argument("--live", action="store_true")
+    shadow_reconcile.add_argument("--authorize-live-capture", action="store_true")
+    shadow_reconcile.add_argument("--timeout", type=float, default=15.0)
+    shadow_reconcile.add_argument("--out", default=None)
+    shadow_reconcile.set_defaults(func=_cmd_shadow_reconcile)
+
+    shadow_evaluate = sub.add_parser("shadow-evaluate", help="evaluate the prospective cohort")
+    _shadow_common(shadow_evaluate)
+    shadow_evaluate.add_argument("--bootstrap-iterations", type=int, default=2000)
+    shadow_evaluate.add_argument("--seed", type=int, default=20261201)
+    shadow_evaluate.add_argument("--out", default=None)
+    shadow_evaluate.set_defaults(func=_cmd_shadow_evaluate)
 
     market = sub.add_parser("market", help="audit historical market mapping readiness")
     market.add_argument("--features", required=True)
