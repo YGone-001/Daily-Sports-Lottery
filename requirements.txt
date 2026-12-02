@@ -4,3 +4,7 @@ requests==2.32.3
 # The production repair tool fails closed without it: an authorization artifact
 # whose approval cannot be verified is never treated as trusted.
 cryptography==50.0.2
+# IANA 时区数据库。Windows 上的 zoneinfo 不附带 tzdata，影子运营需要
+# America/New_York 的夏令时规则来还原数据源的比赛日；缺失时运营层会
+# 阻断（BLOCKED_SCHEDULE_DATE_INTEGRITY），不会退回固定 UTC-5。
+tzdata==2026.6

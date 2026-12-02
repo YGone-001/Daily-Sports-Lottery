@@ -44,6 +44,31 @@ OUTCOME_MALFORMED = "MALFORMED_PAYLOAD"
 MAX_PAGES_PER_DATE = 2
 PER_PAGE = 100
 
+#: 只采集与配额相关的响应头，用于 G3 授权证据；不保存任何请求头或凭据。
+RATE_LIMIT_HEADERS = (
+    "retry-after",
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+    "ratelimit-limit",
+    "ratelimit-remaining",
+    "ratelimit-reset",
+    "x-request-id",
+)
+
+
+def _rate_limit_headers(response) -> dict:
+    headers = getattr(response, "headers", None) or {}
+    captured = {}
+    for name in RATE_LIMIT_HEADERS:
+        try:
+            value = headers.get(name)
+        except AttributeError:
+            value = None
+        if value is not None:
+            captured[name] = str(value)
+    return captured
+
 
 def live_capture_enabled() -> bool:
     return os.environ.get(LIVE_FLAG_ENV, "").strip() == "1"
@@ -104,6 +129,7 @@ class LiveSchedulePort:
         outcome = OUTCOME_OK
         retry_after = None
         detail = None
+        rate_limit_headers: dict = {}
 
         for _target in (targets[0],):
             cursor: str | None = None
@@ -130,36 +156,38 @@ class LiveSchedulePort:
 
                 requests_made += 1
                 last_status_code = response.status_code
+                if not rate_limit_headers:
+                    rate_limit_headers = _rate_limit_headers(response)
                 if 300 <= response.status_code < 400:
                     return self._result(observations, requests_made, OUTCOME_3XX,
                                         last_status_code, ["HTTP_3XX_BLOCKED"], None,
                                         f"redirect_to={response.headers.get('Location')}",
-                                        authorization)
+                                        authorization, rate_limit_headers)
                 if response.status_code in (401, 403):
                     return self._result(observations, requests_made, OUTCOME_AUTH,
                                         last_status_code, ["AUTH_REJECTED"], None, None,
-                                        authorization)
+                                        authorization, rate_limit_headers)
                 if response.status_code == 429:
                     retry_after = _retry_after_seconds(
                         getattr(response, "headers", {}).get("Retry-After"))
                     return self._result(observations, requests_made, OUTCOME_429,
                                         last_status_code, ["RATE_LIMITED"], retry_after, None,
-                                        authorization)
+                                        authorization, rate_limit_headers)
                 if response.status_code >= 500:
                     return self._result(observations, requests_made, OUTCOME_5XX,
                                         last_status_code, [f"HTTP_{response.status_code}"],
-                                        None, None, authorization)
+                                        None, None, authorization, rate_limit_headers)
                 if response.status_code != 200:
                     return self._result(observations, requests_made, OUTCOME_4XX,
                                         last_status_code, [f"HTTP_{response.status_code}"],
-                                        None, None, authorization)
+                                        None, None, authorization, rate_limit_headers)
 
                 try:
                     payload = response.json()
                 except ValueError:
                     return self._result(observations, requests_made, OUTCOME_MALFORMED,
                                         last_status_code, ["MALFORMED_PAYLOAD"], None, None,
-                                        authorization)
+                                        authorization, rate_limit_headers)
 
                 parsed, parse_errors = parse_balldontlie_nba_games(
                     payload, observed_at=datetime.now(timezone.utc))
@@ -171,12 +199,13 @@ class LiveSchedulePort:
                     break
 
         return self._result(observations, requests_made, outcome, last_status_code, errors,
-                            retry_after, detail, authorization)
+                            retry_after, detail, authorization, rate_limit_headers)
 
     @staticmethod
     def _result(observations, requests_made, outcome, status_code, errors,
-                retry_after, detail, authorization) -> dict:
+                retry_after, detail, authorization, rate_limit_headers=None) -> dict:
         return {
+            "rate_limit_headers": dict(rate_limit_headers or {}),
             "status": STATUS_ACTIVE,
             "authorization": authorization,
             "observations": observations,

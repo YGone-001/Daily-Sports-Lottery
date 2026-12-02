@@ -73,6 +73,18 @@ python -m research.cli shadow-scheduler-plan       # 只打印计划，不注册
 
 > ⚠️ 在供应商限额被可靠核验之前，**不得**启用长期无人值守的真实网络运营。
 
+## 4.5 日期映射与 tzdata
+
+数据源的 `dates[]` 按**美国东部比赛日**过滤。运营层因此：
+
+1. 优先用载荷里的 `source_date`（`provider_date_basis = SOURCE_DATE`）；
+2. 缺失时用 `America/New_York`（IANA，含夏令时）换算，并标记 `DERIVED_KICKOFF`；
+3. 每个周期核对 `provider_date` 与开赛时刻在美东时区下的日期是否一致，
+   只要有一条 `SOURCE_DATE` 行对不上 → `BLOCKED_SCHEDULE_DATE_INTEGRITY`，不出预测。
+
+Windows 的 `zoneinfo` 不附带时区库，因此 `requirements.txt` 显式依赖 `tzdata`。
+缺该依赖时运营层会阻断（而不是退回固定 UTC-5 猜测）。
+
 ## 5. 数据新鲜度门禁
 
 判据不是「历史最后一场有多新」，而是：
@@ -143,6 +155,7 @@ Linux 可选适配：`shadow-scheduler-plan --format systemd` 生成 unit 文本
 | `BLOCKED_CLOCK_INTEGRITY` | 系统时钟回拨 | 校时后重跑；不要改历史记录 |
 | `shadow_runner_already_running` | 另一个周期在跑 | 正常；锁在进程退出时由 OS 释放 |
 | 账本审计 `PASS=false` | 证据完整性异常 | 停止采集，保留现场，不要改库 |
+| `BLOCKED_SCHEDULE_DATE_INTEGRITY` | 日期映射不自洽或缺 tzdata | 检查 `schedule_date_integrity` 明细；不要放宽 |
 
 ## 9. 备份与恢复
 

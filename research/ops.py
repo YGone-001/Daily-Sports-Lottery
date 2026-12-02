@@ -116,10 +116,14 @@ RUN_BLOCKED_BUDGET = "BLOCKED_REQUEST_BUDGET"
 RUN_BLOCKED_BACKOFF = "BLOCKED_BACKOFF"
 RUN_BLOCKED_CLOCK = "BLOCKED_CLOCK_INTEGRITY"
 RUN_BLOCKED_STALE = "BLOCKED_STALE_TEAM_STATE"
+RUN_BLOCKED_SCHEDULE_DATE = "BLOCKED_SCHEDULE_DATE_INTEGRITY"
 RUN_FAILED = "FAILED"
 
 CLOCK_LIVE = "SYSTEM_CLOCK_LIVE"
 CLOCK_INJECTED = "INJECTED_REPLAY"
+
+BASIS_SOURCE_DATE = "SOURCE_DATE"
+BASIS_DERIVED_KICKOFF = "DERIVED_KICKOFF"
 
 COMPETITION_REGULAR = "REGULAR"
 COMPETITION_POSTSEASON = "POSTSEASON"
@@ -138,6 +142,7 @@ CREATE TABLE IF NOT EXISTS schedule_games (
     away_code            TEXT,
     scheduled_start_at   TEXT,
     provider_date        TEXT,
+    provider_date_basis  TEXT,
     first_observed_at    TEXT NOT NULL,
     latest_observed_at   TEXT NOT NULL,
     schedule_revision    INTEGER NOT NULL DEFAULT 1,
@@ -267,6 +272,21 @@ class OpsStore:
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info(schedule_games)")}
         if "provider_date" not in columns:
             self.connection.execute("ALTER TABLE schedule_games ADD COLUMN provider_date TEXT")
+        if "provider_date_basis" not in columns:
+            self.connection.execute(
+                "ALTER TABLE schedule_games ADD COLUMN provider_date_basis TEXT")
+        # 补列前写入的行没有 provider_date：用开赛时刻按数据源时区回填，
+        # 但标记为 DERIVED_KICKOFF —— 它不能当作"数据源日期"的证据。
+        pending = [dict(row) for row in self.connection.execute(
+            "SELECT provider_game_id, scheduled_start_at FROM schedule_games"
+            " WHERE provider_date IS NULL AND scheduled_start_at IS NOT NULL")]
+        for row in pending:
+            derived = provider_date_of({"scheduled_start_utc": row["scheduled_start_at"]})
+            if derived:
+                self.connection.execute(
+                    "UPDATE schedule_games SET provider_date = ?, provider_date_basis = ?"
+                    " WHERE provider_game_id = ?",
+                    (derived, BASIS_DERIVED_KICKOFF, row["provider_game_id"]))
 
     def close(self) -> None:
         self.connection.close()
@@ -307,15 +327,16 @@ class OpsStore:
                 first = min(filter(None, [stamp, hint.get(game_id)]))
                 self.connection.execute(
                     "INSERT INTO schedule_games (provider_game_id, season, home_team_id, away_team_id,"
-                    " home_code, away_code, scheduled_start_at, provider_date, first_observed_at,"
-                    " latest_observed_at, schedule_revision, game_status, capture_window_start,"
-                    " capture_window_end, capture_status, capture_reason, last_transition_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " home_code, away_code, scheduled_start_at, provider_date, provider_date_basis,"
+                    " first_observed_at, latest_observed_at, schedule_revision, game_status,"
+                    " capture_window_start, capture_window_end, capture_status, capture_reason,"
+                    " last_transition_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (game_id, str(observation.get("season") or ""),
                      str(observation.get("home_team_identifier") or ""),
                      str(observation.get("away_team_identifier") or ""),
                      observation.get("home_code"), observation.get("away_code"),
-                     decision.scheduled_start_at, provider_date_of(observation), first, stamp, 1, status,
+                     decision.scheduled_start_at, provider_date_of(observation),
+                     _provider_date_basis(observation), first, stamp, 1, status,
                      decision.capture_window_start, decision.prediction_cutoff_at,
                      CAPTURE_PENDING, None, stamp))
                 self._append_schedule_revision(game_id, 1, stamp, decision.scheduled_start_at,
@@ -328,6 +349,14 @@ class OpsStore:
                 changed_fields.append(("scheduled_start_at", decision.scheduled_start_at))
             if status != existing["game_status"]:
                 changed_fields.append(("game_status", status))
+            derived_date = provider_date_of(observation)
+            basis = _provider_date_basis(observation)
+            # 观察到 source_date 时，即使日期值没变也要把依据升级为 SOURCE_DATE，
+            # 否则回填行永远无法成为"数据源日期语义正确"的证据。
+            if derived_date and (derived_date != existing["provider_date"]
+                                 or basis != existing["provider_date_basis"]):
+                changed_fields.append(("provider_date", derived_date))
+                changed_fields.append(("provider_date_basis", basis))
             if changed_fields:
                 revision = int(existing["schedule_revision"]) + 1
                 assignments = ", ".join(f"{name} = ?" for name, _ in changed_fields)
@@ -679,20 +708,81 @@ def _game_status_of(observation: dict) -> str:
     return GAME_STATUS_SCHEDULED
 
 
-#: 数据源的 ``dates`` 参数按**美国东部比赛日**过滤（实测请求 2026-12-02 返回的是
-#: UTC 2026-12-03T00:00Z 开赛的比赛）。没有 ``source_date`` 时用 UTC-5 反推，
-#: 两者只在 UTC 04:00-05:00 区间可能差一天，NBA 该时段无比赛。
-PROVIDER_DATE_UTC_OFFSET_HOURS = 5
+#: 数据源的 ``dates`` 参数按**美国东部比赛日**过滤（实测请求 ``2026-12-02`` 返回的是
+#: UTC ``2026-12-03T00:00Z`` 开赛的比赛，对应美东 ``12-01 19:00``）。
+#: 因此日期换算必须用带夏令时规则的 IANA 时区，**不能**用固定 UTC-5：
+#: 夏季（EDT=UTC-4）的 UTC 04:00-05:00 区间会差一天。
+PROVIDER_DATE_TIMEZONE = "America/New_York"
+PROVIDER_DATE_FALLBACK_HOURS = 5  # 仅在没有 tzdata 时降级使用，且会被标记为 degraded
+
+
+def _provider_tz():
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(PROVIDER_DATE_TIMEZONE), None
+    except Exception:  # noqa: BLE001 - 缺 tzdata 时降级，但不静默
+        return timezone(timedelta(hours=-PROVIDER_DATE_FALLBACK_HOURS)), "TZDATA_UNAVAILABLE"
+
+
+def _provider_date_basis(observation: dict) -> str:
+    explicit = observation.get("source_date")
+    if isinstance(explicit, str) and len(explicit.strip()) == 10:
+        return BASIS_SOURCE_DATE
+    return BASIS_DERIVED_KICKOFF
 
 
 def provider_date_of(observation: dict) -> str | None:
+    """数据源比赛日：优先用 ``source_date``，缺失时按 America/New_York 换算。"""
     explicit = observation.get("source_date")
     if isinstance(explicit, str) and len(explicit.strip()) == 10:
         return explicit.strip()
     start = parse_aware(observation.get("scheduled_start_utc"))
     if start is None:
         return None
-    return (start - timedelta(hours=PROVIDER_DATE_UTC_OFFSET_HOURS)).date().isoformat()
+    tz, _degraded = _provider_tz()
+    return start.astimezone(tz).date().isoformat()
+
+
+def schedule_date_integrity(ops: "OpsStore") -> dict:
+    """核对 ``provider_date`` 与开赛时刻是否自洽。
+
+    只要有一条记录对不上，就说明日期映射假设不成立，此时不得放行预测。
+    """
+    mismatches = []
+    checked = 0
+    derived_rows = 0
+    for game in ops.schedule_games():
+        if not game.get("provider_date"):
+            continue
+        start = parse_aware(game["scheduled_start_at"])
+        if start is None:
+            continue
+        if game.get("provider_date_basis") != BASIS_SOURCE_DATE:
+            # 回填得到的日期不能作为"数据源日期语义正确"的证据
+            derived_rows += 1
+            continue
+        checked += 1
+        expected = provider_date_of({"scheduled_start_utc": game["scheduled_start_at"]})
+        if expected and expected != game["provider_date"]:
+            mismatches.append({"provider_game_id": game["provider_game_id"],
+                               "provider_date": game["provider_date"],
+                               "derived_from_kickoff": expected,
+                               "scheduled_start_at": game["scheduled_start_at"]})
+    _tz, degraded = _provider_tz()
+    verdict = "PASS" if (checked and not mismatches and not degraded) else (
+        "BLOCKED_SCHEDULE_DATE_INTEGRITY" if (mismatches or degraded or not checked) else "PASS")
+    return {
+        "verdict": verdict,
+        "timezone": PROVIDER_DATE_TIMEZONE,
+        "tzdata_degraded": degraded,
+        "checked_games": checked,
+        "derived_rows_not_evidence": derived_rows,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches[:10],
+        "note": ("provider_date 来自数据源 source_date；此检查把它与开赛时刻在 "
+                 "America/New_York 下的日期对比，用于证明日期映射假设成立"),
+    }
 
 
 def competition_type_of(observation: dict) -> str:
@@ -965,8 +1055,8 @@ def _dates_needing_results(ops: OpsStore, *, now: datetime, policy: dict) -> lis
             continue
         if game["provider_game_id"] in history_ids:
             continue
-        day = game.get("provider_date") or (start - timedelta(
-            hours=PROVIDER_DATE_UTC_OFFSET_HOURS)).date().isoformat()
+        day = game.get("provider_date") or provider_date_of(
+            {"scheduled_start_utc": game["scheduled_start_at"]})
         if day not in dates:
             dates.append(day)
     return sorted(dates)[:policy["max_result_dates_per_cycle"]]
@@ -1042,10 +1132,17 @@ def run_operational_cycle(*, ops: OpsStore, ledger, network, now: datetime,
         made = int(result.get("network_requests") or 0)
         requests_used += made
         if made:
+            # 配额相关响应头随请求一起入库，作为 G3 授权证据；不含请求头与凭据
+            headers = result.get("rate_limit_headers") or {}
+            detail_payload = {"detail": result.get("detail"),
+                              "retry_after_seconds": result.get("retry_after_seconds"),
+                              "rate_limit_headers": headers}
             ops.record_request(at=now, cycle_id=run_id, kind=kind,
                                outcome=str(result.get("outcome") or "OK"),
                                status_code=result.get("status_code"),
-                               detail=result.get("detail"), policy=budget_policy)
+                               detail=json.dumps(detail_payload, ensure_ascii=False,
+                                                 sort_keys=True),
+                               policy=budget_policy)
         fetch_log.append({"kind": kind, "dates": dates, "status": "ACTIVE",
                           "requests": made, "observations": len(result.get("observations") or [])})
         return list(result.get("observations") or [])
@@ -1106,13 +1203,17 @@ def run_operational_cycle(*, ops: OpsStore, ledger, network, now: datetime,
         ops.observe_schedule(list(observations.values()), observed_at=now, policy=policy,
                              first_seen_hint=first_seen_hint)
 
-    # 4) 新鲜度门禁（在预测之前）
+    # 4) 门禁（在预测之前）：日期映射必须自洽，球队状态必须新鲜
+    date_integrity = schedule_date_integrity(ops)
     freshness = assess_team_state_freshness(ops=ops, cutoff=now, policy=freshness_policy)
 
     # 5) 采集
     capture_summary = {"outcome_counts": {}, "details": []}
     predictions_inserted = 0
-    if freshness["verdict"] != "PASS":
+    if date_integrity["verdict"] != "PASS":
+        capture_summary = {"outcome_counts": {RUN_BLOCKED_SCHEDULE_DATE: 1}, "details": [],
+                           "blocked": date_integrity}
+    elif freshness["verdict"] != "PASS":
         capture_summary = {"outcome_counts": {RUN_BLOCKED_STALE: 1}, "details": [],
                            "blocked": freshness}
     else:
@@ -1148,7 +1249,9 @@ def run_operational_cycle(*, ops: OpsStore, ledger, network, now: datetime,
 
     outcome = RUN_OK if (schedule_refreshed or history_ingested or predictions_inserted
                          or outcomes_appended) else RUN_NO_OP
-    if freshness["verdict"] != "PASS":
+    if date_integrity["verdict"] != "PASS":
+        outcome = RUN_BLOCKED_SCHEDULE_DATE
+    elif freshness["verdict"] != "PASS":
         outcome = RUN_BLOCKED_STALE
 
     detail = {
@@ -1158,6 +1261,7 @@ def run_operational_cycle(*, ops: OpsStore, ledger, network, now: datetime,
         "history_ingested": history_ingested,
         "history_rejected": history_rejected,
         "freshness": freshness,
+        "schedule_date_integrity": date_integrity,
         "capture": capture_summary,
         "reconcile": {k: len(v) for k, v in reconcile_summary.items() if isinstance(v, list)},
         "final_outcomes_in_ledger": reconcile_summary.get("final_outcomes_in_ledger"),
@@ -1185,6 +1289,7 @@ def run_operational_cycle(*, ops: OpsStore, ledger, network, now: datetime,
         "outcomes_appended": outcomes_appended,
         "capture_outcome_counts": capture_summary.get("outcome_counts", {}),
         "freshness": freshness,
+        "schedule_date_integrity": date_integrity,
         "capture_status": capture_status,
         "next_run_at": plan["next_run_at"],
         "next_run_reason": plan["reason"],
@@ -1256,6 +1361,7 @@ def operational_status(*, ops: OpsStore, ledger) -> dict:
                  "consecutive_failures": int(ops.state_get("consecutive_failures") or 0)},
         "request_budget": budget,
         "history": ops.history_status(),
+        "schedule_date_integrity": schedule_date_integrity(ops),
         "coverage": coverage,
         "evaluation_gate": evaluation,
         "thresholds": {"games": PRELIMINARY_MIN_GAMES, "game_days": PRELIMINARY_MIN_GAME_DAYS},

@@ -1906,8 +1906,13 @@ git log --format=%s | grep -nEi '(^|[^A-Za-z0-9])(phase|stage)[A-Za-z0-9]*([^A-Z
   `INJECTED_REPLAY`；真实模式一律取系统时钟，并在时钟回拨（新时间早于上次成功运行）时
   `BLOCKED_CLOCK_INTEGRITY` 直接退出，不发请求。
 - **数据源的日期参数不是 UTC 日**：BALLDONTLIE 的 `dates[]` 按美国东部比赛日过滤
-  （实测请求 `2026-12-02` 返回的是 UTC `2026-12-03T00:00Z` 开赛的比赛）。
-  落库时用数据源自己的 `source_date`，缺失时才按 UTC-5 反推。**不得**用北京日或 UTC 日直接当查询日。
+  （实测请求 `2026-12-02` 返回的是 UTC `2026-12-03T00:00Z` 开赛的比赛，对应美东 12-01 19:00）。
+  落库时用数据源自己的 `source_date`；缺失时按 **`America/New_York`（IANA，含夏令时）** 换算，
+  **不得**用固定 UTC-5 或北京日/UTC 日直接当查询日。缺 `tzdata` 时运营层
+  `BLOCKED_SCHEDULE_DATE_INTEGRITY`，不得降级猜测。
+- **日期映射必须可证**：`provider_date` 记录 `provider_date_basis`
+  （`SOURCE_DATE` / `DERIVED_KICKOFF`）。只有 `SOURCE_DATE` 行能作为"日期语义正确"的证据；
+  回填行不计入。任何一条 `SOURCE_DATE` 行与开赛时刻在美东时区下不一致 → 阻断出预测。
 - **不带日期过滤的 `/v1/games` 必须拒绝**：实测会从赛季最早一场开始翻页，返回数百条
   `datetime` 为 null 的旧赛事。没有可解析开赛时间的观测一律不入生命周期表。
 - **漏采不能只看计数器**：`capture_attempts` 只在「窗口打开时跑过周期」才留痕；

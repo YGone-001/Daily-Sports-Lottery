@@ -32,6 +32,8 @@ from research.ops import (
     evaluate_gate,
     operational_status,
     plan_next_run,
+    provider_date_of,
+    provider_date_of,
     refresh_capture_status,
     resolve_clock,
     run_operational_cycle,
@@ -65,6 +67,8 @@ def _observation(game_id: str = "G1", *, kickoff: datetime = KICKOFF,
         "home_team_identifier": f"bdl:{home[0]}",
         "away_team_identifier": f"bdl:{away[0]}",
         "scheduled_start_utc": kickoff.isoformat(),
+        # 真实载荷一定带 date 字段；用它当 provider_date 的证据来源
+        "source_date": provider_date_of({"scheduled_start_utc": kickoff.isoformat()}),
         "observed_at": observed_at.isoformat(),
         "home_team_score": home_score,
         "away_team_score": away_score,
@@ -651,3 +655,140 @@ def test_operational_status_exposes_required_sections(env):
         assert key in status
     assert status["thresholds"] == {"games": 300, "game_days": 40}
     assert status["calibration_method"] == "identity"
+
+
+# ---------------------------------------------------------------------------
+# 赛程日期 / 时区完整性
+# ---------------------------------------------------------------------------
+
+def test_provider_date_uses_dst_rules_not_a_fixed_offset():
+    from research.ops import provider_date_of
+
+    # 2026-07-15 是夏令时（EDT=UTC-4）：04:30Z 已是当地 00:30，属于 07-15。
+    # 固定 UTC-5 会错误地算成 07-14。
+    assert provider_date_of({"scheduled_start_utc": "2026-07-15T04:30:00+00:00"}) == "2026-07-15"
+    # 冬季（EST=UTC-5）：04:30Z 是当地前一天 23:30。
+    assert provider_date_of({"scheduled_start_utc": "2026-12-02T04:30:00+00:00"}) == "2026-12-01"
+
+
+def test_provider_date_offset_switches_at_dst_boundary():
+    from research.ops import _provider_tz
+
+    tz, degraded = _provider_tz()
+    assert degraded is None
+    before = datetime(2026, 3, 8, 6, 30, tzinfo=UTC).astimezone(tz)
+    after = datetime(2026, 3, 8, 7, 30, tzinfo=UTC).astimezone(tz)
+    assert before.utcoffset() == timedelta(hours=-5)   # 春季切换前 EST
+    assert after.utcoffset() == timedelta(hours=-4)    # 切换后 EDT
+
+
+def test_provider_date_prefers_source_date():
+    from research.ops import provider_date_of
+
+    observation = {"source_date": "2026-12-01",
+                   "scheduled_start_utc": "2026-12-02T00:00:00+00:00"}
+    assert provider_date_of(observation) == "2026-12-01"
+
+
+def test_provider_date_is_none_without_any_time_evidence():
+    from research.ops import provider_date_of
+
+    assert provider_date_of({"source_date": None, "scheduled_start_utc": None}) is None
+
+
+def test_schedule_date_integrity_detects_mismatch(env):
+    from research.ops import schedule_date_integrity
+
+    ops, _, _ = env
+    # 12-04T00:00Z 在美东是 12-03 19:00，provider_date 应为 12-03
+    ops.observe_schedule([_observation()], observed_at=IN_WINDOW)
+    game = ops.schedule_games()[0]
+    assert game["provider_date"] == "2026-12-03"
+    assert schedule_date_integrity(ops)["verdict"] == "PASS"
+
+    ops.connection.execute("UPDATE schedule_games SET provider_date = '2026-12-04'")
+    ops.connection.commit()
+    result = schedule_date_integrity(ops)
+    assert result["verdict"] == "BLOCKED_SCHEDULE_DATE_INTEGRITY"
+    assert result["mismatch_count"] == 1
+
+
+def test_cycle_blocks_capture_when_date_integrity_fails(env):
+    ops, ledger, _ = env
+    ops.seed_history(_seed_games(), ingested_at=datetime(2026, 11, 25, tzinfo=UTC))
+    # 数据源给出的比赛日与开赛时刻在 America/New_York 下对不上 → 不得放行
+    bad = dict(_observation(), source_date="2026-12-31")
+    result = run_operational_cycle(ops=ops, ledger=ledger,
+                                   network=FakePort([[bad]]),
+                                   now=IN_WINDOW, clock_source=CLOCK_INJECTED,
+                                   authorize_live=True)
+    assert result["outcome"] == "BLOCKED_SCHEDULE_DATE_INTEGRITY"
+    assert result["predictions_inserted"] == 0
+    assert ledger.predictions() == []
+
+
+# ---------------------------------------------------------------------------
+# 请求预算不得被绕过
+# ---------------------------------------------------------------------------
+
+def test_rate_limit_headers_are_captured(monkeypatch):
+    from tools import nba_shadow_ops
+
+    class Response:
+        status_code = 200
+        headers = {"x-ratelimit-limit": "5", "x-ratelimit-remaining": "3",
+                   "x-request-id": "abc"}
+
+        def json(self):
+            return {"data": [], "meta": {}}
+
+    monkeypatch.setenv("DSL_SHADOW_LIVE_CAPTURE", "1")
+    monkeypatch.setenv("DSL_BDL_API_KEY", "test-key")
+    monkeypatch.setattr("requests.get", lambda *a, **k: Response())
+    result = nba_shadow_ops.LiveSchedulePort().fetch(dates=["2026-12-03"], authorize=True)
+    assert result["rate_limit_headers"]["x-ratelimit-limit"] == "5"
+    assert result["rate_limit_headers"]["x-ratelimit-remaining"] == "3"
+    # 不得采集请求头或凭据
+    assert all("authorization" not in k.lower() for k in result["rate_limit_headers"])
+
+
+def test_quota_headers_are_persisted_in_the_request_ledger(env):
+    import json as _json
+
+    ops, ledger, _ = env
+    ops.seed_history(_seed_games(), ingested_at=datetime(2026, 11, 25, tzinfo=UTC))
+
+    class Port:
+        def fetch(self, *, dates=None, authorize):
+            return {"status": "ACTIVE", "observations": [_observation()],
+                    "network_requests": 1, "outcome": "OK", "status_code": 200,
+                    "detail": None, "retry_after_seconds": None,
+                    "rate_limit_headers": {"x-ratelimit-remaining": "4"}}
+
+    run_operational_cycle(ops=ops, ledger=ledger, network=Port(), now=IN_WINDOW,
+                          clock_source=CLOCK_INJECTED, authorize_live=True)
+    row = ops.connection.execute(
+        "SELECT detail FROM request_ledger ORDER BY request_id DESC LIMIT 1").fetchone()
+    payload = _json.loads(row["detail"])
+    assert payload["rate_limit_headers"]["x-ratelimit-remaining"] == "4"
+
+
+def test_no_http_client_outside_the_network_port():
+    """运营入口不得绕过统一预算端口：research/ 与 cli 里不能出现 HTTP 客户端。"""
+    from pathlib import Path as _Path
+
+    root = _Path(__file__).resolve().parents[1]
+    forbidden = ("import requests", "from requests", "import httpx", "from httpx")
+    offenders = []
+    for path in list((root / "research").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                offenders.append(f"{path.name}:{token}")
+    assert offenders == []
+    # 网络访问只允许出现在 tools/ 的两个模块里
+    allowed = {"nba_shadow_ops.py", "nba_shadow_live.py"}
+    for path in (root / "tools").glob("nba_shadow*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "import requests" in text:
+            assert path.name in allowed

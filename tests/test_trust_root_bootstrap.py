@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v15-basketball-shadow-operations"
+SCOPE_VERSION = "offline-root-pilot-v16-shadow-date-integrity"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -216,6 +216,8 @@ ALLOWED_PATHS = frozenset((
     "tools/nba_shadow_scheduler.py",
     "tests/test_research_ops.py",
     "docs/basketball-shadow-operations.md",
+    # IANA tzdata: the shadow operator maps provider dates through America/New_York
+    "requirements.txt",
     ".gitignore"))
 
 
