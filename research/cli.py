@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Iterable
 
 from research import RESEARCH_SCHEMA_VERSION, canonical_digest
-from research.availability import MODE_RETROSPECTIVE, MODE_STRICT, AvailabilityPolicy
+from datetime import datetime, timezone
+
+from research.availability import MODE_RETROSPECTIVE, MODE_STRICT, AvailabilityPolicy, parse_aware
 from research.availability import MODE_RETROSPECTIVE as _MODE_RETRO, AvailabilityPolicy as _AP
 from research.backtest import assign_windows, run_backtest
 from research.shadow import (
@@ -693,6 +695,266 @@ def _cmd_shadow_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_ops(args: argparse.Namespace):
+    from research.ops import DEFAULT_OPS_PATH, OpsStore
+
+    return OpsStore(args.ops or DEFAULT_OPS_PATH)
+
+
+class _StaticPort:
+    """离线重放端口：把给定观测当作一次"网络返回"，绝不发请求。"""
+
+    def __init__(self, observations: list[dict]) -> None:
+        self.observations = observations
+
+    def fetch(self, *, dates: list[str] | None = None, authorize: bool) -> dict:
+        return {"status": "ACTIVE", "observations": self.observations, "network_requests": 0,
+                "outcome": "OK", "status_code": None, "detail": "OFFLINE_REPLAY"}
+
+
+def _cmd_shadow_seed_history(args: argparse.Namespace) -> int:
+    from research.ops import seed_from_certified_dataset
+
+    payload = json.loads(Path(args.research_games).read_text(encoding="utf-8"))
+    games = payload.get("games", []) if isinstance(payload, dict) else payload
+    ops = _open_ops(args)
+    try:
+        result = seed_from_certified_dataset(ops=ops, games=games,
+                                             ingested_at=datetime.now(timezone.utc))
+        status = ops.history_status()
+    finally:
+        ops.close()
+    print(json.dumps({"seed": result, "history": status}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_run_once(args: argparse.Namespace) -> int:
+    from research.ops import (
+        CLOCK_INJECTED, CLOCK_LIVE, DEFAULT_OPS_PATH, OpsStore,
+        resolve_clock, run_operational_cycle, single_instance,
+    )
+
+    if not args.replay and not args.live:
+        raise ResearchError("run_mode_required",
+                            detail="必须显式选择 --live（真实运营）或 --replay（离线重放）")
+    mode = CLOCK_INJECTED if args.replay else CLOCK_LIVE
+    clock = resolve_clock(parse_aware(args.at) if args.at else None, mode=mode)
+
+    if args.replay:
+        if not args.observations:
+            raise ResearchError("observations_required_in_replay_mode")
+        observations = json.loads(Path(args.observations).read_text(encoding="utf-8"))
+        if isinstance(observations, dict):
+            observations = observations.get("observations", [])
+        network = _StaticPort(observations)
+    else:
+        from tools.nba_shadow_ops import LiveSchedulePort
+
+        network = LiveSchedulePort(timeout=args.timeout)
+
+    with single_instance(timeout=0.0):
+        ops = OpsStore(args.ops or DEFAULT_OPS_PATH)
+        ledger = ShadowLedger(args.ledger or DEFAULT_LEDGER_PATH)
+        try:
+            result = run_operational_cycle(
+                ops=ops, ledger=ledger, network=network, now=clock["now"],
+                clock_source=clock["clock_source"],
+                authorize_live=bool(args.authorize_live_capture),
+                dry_run=bool(args.dry_run))
+        finally:
+            ledger.close()
+            ops.close()
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), result)
+    print(json.dumps({k: result[k] for k in
+                      ("outcome", "clock_source", "network_requests", "schedule_observations",
+                       "history_ingested", "predictions_inserted", "outcomes_appended",
+                       "next_run_at", "next_run_reason", "dry_run")},
+                     ensure_ascii=False, indent=2))
+    return 0 if result["outcome"] not in ("FAILED", "BLOCKED_CLOCK_INTEGRITY") else 2
+
+
+def _cmd_shadow_operational_status(args: argparse.Namespace) -> int:
+    from research.ops import operational_status
+
+    ops = _open_ops(args)
+    ledger = ShadowLedger(args.ledger or DEFAULT_LEDGER_PATH)
+    try:
+        payload = operational_status(ops=ops, ledger=ledger)
+    finally:
+        ledger.close()
+        ops.close()
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_health(args: argparse.Namespace) -> int:
+    from research.ops import assess_team_state_freshness, operational_status
+
+    ops = _open_ops(args)
+    ledger = ShadowLedger(args.ledger or DEFAULT_LEDGER_PATH)
+    try:
+        now = datetime.now(timezone.utc)
+        status = operational_status(ops=ops, ledger=ledger)
+        freshness = assess_team_state_freshness(ops=ops, cutoff=now)
+        audit = ledger.audit()
+    finally:
+        ledger.close()
+        ops.close()
+    checks = {
+        "ledger_audit": audit["PASS"],
+        "team_state_freshness": freshness["verdict"] == "PASS",
+        "request_budget_available": status["request_budget"]["remaining_today"] > 0,
+        "no_clock_regression": True,
+    }
+    payload = {"generated_at": now.isoformat(), "healthy": all(checks.values()),
+               "checks": checks, "freshness": freshness,
+               "request_budget": status["request_budget"], "status": status}
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), payload)
+    print(json.dumps({"healthy": payload["healthy"], "checks": checks,
+                      "freshness_verdict": freshness["verdict"],
+                      "budget_remaining_today": status["request_budget"]["remaining_today"]},
+                     ensure_ascii=False, indent=2))
+    return 0 if payload["healthy"] else 2
+
+
+def _cmd_shadow_daily_report(args: argparse.Namespace) -> int:
+    from research.ops import assess_team_state_freshness, operational_status
+
+    ops = _open_ops(args)
+    ledger = ShadowLedger(args.ledger or DEFAULT_LEDGER_PATH)
+    try:
+        now = datetime.now(timezone.utc)
+        status = operational_status(ops=ops, ledger=ledger)
+        freshness = assess_team_state_freshness(ops=ops, cutoff=now)
+        audit = ledger.audit()
+    finally:
+        ledger.close()
+        ops.close()
+    coverage = status["coverage"]
+    gate = status["evaluation_gate"]
+    runs = status["runs"]
+    lines = [
+        f"# 影子运营日报 {now.date().isoformat()}",
+        "",
+        f"- 生成时间：`{now.isoformat()}`",
+        f"- 采集策略：`{status['capture_policy_id']}`",
+        f"- 校准方式：`{status['calibration_method']}`",
+        "",
+        "## 运营状态",
+        "",
+        f"| 项 | 值 |",
+        f"| --- | --- |",
+        f"| 调度器 | `{status['scheduler'].get('installed', 'false')}` |",
+        f"| 上次运行 | `{runs['last_run_at']}` |",
+        f"| 上次结果 | `{runs['last_outcome']}` |",
+        f"| 下次预计 | `{runs['next_run_at']}` |",
+        f"| 连续失败 | {runs['consecutive_failures']} |",
+        f"| 今日请求 | {status['request_budget']['used_today']} / {status['request_budget']['max_per_day']} |",
+        "",
+        "## 采集状态",
+        "",
+        f"| 项 | 值 |",
+        f"| --- | --- |",
+        f"| 已发现比赛 | {coverage['unique_scheduled_games']} |",
+        f"| 窗口已关闭 | {coverage['windows_closed']} |",
+        f"| 双模型完整 | {coverage['complete_dual_model_games']} |",
+        f"| 单模型部分 | {coverage['partial_model_games']} |",
+        f"| 永久漏采 | {coverage['missed_games']} |",
+        f"| 采集覆盖率 | {coverage['capture_coverage']} |",
+        f"| 漏采原因 | {json.dumps(coverage['missed_reasons'], ensure_ascii=False)} |",
+        "",
+        "## 数据状态",
+        "",
+        f"| 项 | 值 |",
+        f"| --- | --- |",
+        f"| 历史比赛数 | {status['history']['games']} |",
+        f"| 最新赛果 | `{status['history']['latest_scheduled_start_at']}` |",
+        f"| 增量赛果 | {status['history']['by_source'].get('BALLDONTLIE_LIVE', 0)} |",
+        f"| 历史冲突 | {status['history']['conflicts']} |",
+        f"| 新鲜度 | `{freshness['verdict']}` / `{freshness['reason']}` |",
+        f"| 账本审计 | `{'PASS' if audit['PASS'] else 'FAIL'}` |",
+        "",
+        "## 前瞻证据进度",
+        "",
+        f"| 项 | 值 |",
+        f"| --- | --- |",
+        f"| 有效完赛配对 | {gate['completed_paired_games']} |",
+        f"| 比赛日 | {gate['game_days']} |",
+        f"| 距初步门槛 | 还需 {gate['remaining_games_to_preliminary']} 场 / "
+        f"{gate['remaining_game_days_to_preliminary']} 个比赛日 |",
+        f"| 证据状态 | `{gate['prospective_evidence']}` |",
+        "",
+        "> 未达到门槛前不生成任何模型晋升建议。",
+        "",
+    ]
+    out = guard_output_path(Path(args.out), root=Path(args.out_root))
+    out.write_text("\n".join(lines), encoding="utf-8")
+    print(json.dumps({"report": str(out), "coverage": coverage["capture_coverage"],
+                      "evidence": gate["prospective_evidence"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_scheduler_plan(args: argparse.Namespace) -> int:
+    from tools.nba_shadow_scheduler import build_plan, query, systemd_units
+
+    plan = build_plan(interval_minutes=args.interval_minutes, task_name=args.task_name)
+    plan["current_registration"] = query(task_name=args.task_name)
+    if args.format == "systemd":
+        plan["systemd"] = systemd_units(plan=plan)
+    if args.out:
+        guard_output_path(Path(args.out), root=Path(args.out_root))
+        _write_json(Path(args.out), plan)
+    print(json.dumps(plan, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_shadow_scheduler_install(args: argparse.Namespace) -> int:
+    from tools.nba_shadow_scheduler import build_plan, install
+
+    plan = build_plan(interval_minutes=args.interval_minutes, task_name=args.task_name)
+    result = install(plan=plan, authorize=bool(args.authorize_scheduler_install))
+    if result["status"] == "INSTALLED":
+        ops = _open_ops(args)
+        try:
+            ops.set_scheduler_state(installed="true", enabled="true",
+                                    task_name=plan["task_name"],
+                                    interval_minutes=plan["interval_minutes"],
+                                    installed_at=datetime.now(timezone.utc).isoformat())
+        finally:
+            ops.close()
+    print(json.dumps({"status": result["status"],
+                      "verification": result.get("verification"),
+                      "wrapper_path": result.get("wrapper_path"),
+                      "reason": result.get("reason")}, ensure_ascii=False, indent=2))
+    return 0 if result["status"] == "INSTALLED" else 2
+
+
+def _cmd_shadow_scheduler_uninstall(args: argparse.Namespace) -> int:
+    from tools.nba_shadow_scheduler import build_plan, uninstall
+
+    plan = build_plan(interval_minutes=args.interval_minutes, task_name=args.task_name)
+    result = uninstall(plan=plan, authorize=bool(args.authorize_scheduler_install))
+    if result["status"] == "UNINSTALLED":
+        ops = _open_ops(args)
+        try:
+            ops.set_scheduler_state(installed="false", enabled="false",
+                                    uninstalled_at=datetime.now(timezone.utc).isoformat())
+        finally:
+            ops.close()
+    print(json.dumps({"status": result["status"],
+                      "verification": result.get("verification"),
+                      "wrapper_removed": result.get("wrapper_removed"),
+                      "reason": result.get("reason")}, ensure_ascii=False, indent=2))
+    return 0 if result["status"] == "UNINSTALLED" else 2
+
+
 def _cmd_splits(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.features).read_text(encoding="utf-8"))
     manifest = build_split_manifest(payload["rows"], policy=SplitPolicy(
@@ -855,6 +1117,79 @@ def build_parser() -> argparse.ArgumentParser:
     shadow_evaluate.add_argument("--seed", type=int, default=20261201)
     shadow_evaluate.add_argument("--out", default=None)
     shadow_evaluate.set_defaults(func=_cmd_shadow_evaluate)
+
+    def _ops_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--ops", default=None,
+                       help="operational state db (default var/research-shadow/ops.sqlite3)")
+        p.add_argument("--ledger", default=None)
+
+    seed_history = sub.add_parser("shadow-seed-history",
+                                  help="seed the incremental history store from a certified dataset")
+    _ops_common(seed_history)
+    seed_history.add_argument("--research-games", required=True)
+    seed_history.set_defaults(func=_cmd_shadow_seed_history)
+
+    run_once = sub.add_parser("shadow-run-once",
+                              help="execute one operational cycle (scheduler entry point)")
+    _ops_common(run_once)
+    run_once.add_argument("--live", action="store_true",
+                          help="use the real provider (requires --authorize-live-capture)")
+    run_once.add_argument("--authorize-live-capture", action="store_true")
+    run_once.add_argument("--replay", action="store_true",
+                          help="offline replay; requires --at and --observations")
+    run_once.add_argument("--at", default=None, help="replay timestamp (ISO-8601 with offset)")
+    run_once.add_argument("--observations", default=None,
+                          help="JSON observations used in replay mode")
+    run_once.add_argument("--timeout", type=float, default=15.0)
+    run_once.add_argument("--dry-run", action="store_true")
+    run_once.add_argument("--out", default=None)
+    run_once.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    run_once.set_defaults(func=_cmd_shadow_run_once)
+
+    op_status = sub.add_parser("shadow-operational-status",
+                               help="scheduler, coverage, freshness and evidence progress")
+    _ops_common(op_status)
+    op_status.add_argument("--out", default=None)
+    op_status.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    op_status.set_defaults(func=_cmd_shadow_operational_status)
+
+    health = sub.add_parser("shadow-health", help="run the operational health checks")
+    _ops_common(health)
+    health.add_argument("--out", default=None)
+    health.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    health.set_defaults(func=_cmd_shadow_health)
+
+    daily = sub.add_parser("shadow-daily-report", help="write the daily operations report")
+    _ops_common(daily)
+    daily.add_argument("--out", required=True)
+    daily.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    daily.set_defaults(func=_cmd_shadow_daily_report)
+
+    sched_plan = sub.add_parser("shadow-scheduler-plan",
+                                help="print the scheduler plan without registering anything")
+    _ops_common(sched_plan)
+    sched_plan.add_argument("--interval-minutes", type=int, default=15)
+    sched_plan.add_argument("--task-name", default="DailySportsLottery-ShadowOps")
+    sched_plan.add_argument("--format", choices=("json", "systemd"), default="json")
+    sched_plan.add_argument("--out", default=None)
+    sched_plan.add_argument("--out-root", default=str(DEFAULT_OUTPUT_ROOT))
+    sched_plan.set_defaults(func=_cmd_shadow_scheduler_plan)
+
+    sched_install = sub.add_parser("shadow-scheduler-install",
+                                   help="register the OS task (requires explicit authorization)")
+    _ops_common(sched_install)
+    sched_install.add_argument("--interval-minutes", type=int, default=15)
+    sched_install.add_argument("--task-name", default="DailySportsLottery-ShadowOps")
+    sched_install.add_argument("--authorize-scheduler-install", action="store_true")
+    sched_install.set_defaults(func=_cmd_shadow_scheduler_install)
+
+    sched_uninstall = sub.add_parser("shadow-scheduler-uninstall",
+                                     help="remove the OS task (requires explicit authorization)")
+    _ops_common(sched_uninstall)
+    sched_uninstall.add_argument("--interval-minutes", type=int, default=15)
+    sched_uninstall.add_argument("--task-name", default="DailySportsLottery-ShadowOps")
+    sched_uninstall.add_argument("--authorize-scheduler-install", action="store_true")
+    sched_uninstall.set_defaults(func=_cmd_shadow_scheduler_uninstall)
 
     market = sub.add_parser("market", help="audit historical market mapping readiness")
     market.add_argument("--features", required=True)

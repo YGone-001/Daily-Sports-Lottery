@@ -509,6 +509,12 @@ def parse_balldontlie_nba_games(
             "home_tricode": str(home_team.get("abbreviation") or ""),
             "away_tricode": str(visitor_team.get("abbreviation") or ""),
             "scheduled_start_utc": raw_utc.strip() if isinstance(raw_utc, str) and parse_status == "VALID_UTC" else (raw_utc if isinstance(raw_utc, str) else None),
+            # 纯透传：让增量历史与赛果关联从同一份赛程载荷取到比分、加时数与
+            # 常规赛/季后赛标记，避免为每场比赛单独请求比分端点。
+            "home_team_score": g.get("home_team_score"),
+            "away_team_score": g.get("visitor_team_score"),
+            "period": g.get("period"),
+            "postseason": g.get("postseason"),
             "beijing_date": bj_date,
             "beijing_time": bj_time,
             "time_parse_status": parse_status,

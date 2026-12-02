@@ -495,3 +495,64 @@ python -m research.cli shadow-export    --out reports/<dir>/export.json
 | 更强时间稳定性 | ≥500 场、≥60 个比赛日、≥3 个时间窗口 |
 
 未达标 → `INSUFFICIENT_PROSPECTIVE_EVIDENCE`。达标也不等于可晋升。
+
+---
+
+## 十四、自动化运营层
+
+第十三节定义的是「一次采集」的契约；本节定义「无人值守地反复执行」需要额外满足的条件。
+
+### 14.1 职责分层
+
+| 层 | 模块 | 是否联网 | 可变状态 |
+| --- | --- | --- | --- |
+| 编排 | `research/ops.py` | 否 | `ops.sqlite3` |
+| 网络 | `tools/nba_shadow_ops.py` | 是（默认关闭） | 无 |
+| 调度 | `tools/nba_shadow_scheduler.py` | 否（只生成/执行 `schtasks`） | 无 |
+
+`research/` 仍然不导入 HTTP 客户端；运营周期通过 `network.fetch(dates=..., authorize=...)`
+端口拿数据，测试用假端口替换。
+
+### 14.2 一次周期 = 一次请求 + 一次结果复用
+
+赛程发现窗口取「北京昨天 → 未来 3 天」，**一次请求**同时满足两个目的：
+
+1. 发现新赛程 / 改期 / 延期；
+2. 吸收最近完赛结果（同一份载荷里已带比分）。
+
+只有当缺口早于发现窗口时才追加按数据源比赛日的结果请求，每周期最多 2 次。
+
+### 14.3 数据源日期语义
+
+`dates[]` 按**美国东部比赛日**过滤，不是 UTC 日，也不是北京日。
+落库用数据源自己的 `source_date`；缺失时才按 UTC-5 反推。
+不带日期过滤的 `/v1/games` 会返回数百条 `datetime` 为 null 的旧赛事，必须拒绝。
+
+### 14.4 增量历史与球队实力
+
+```text
+history_games
+├── CERTIFIED_SEED   来自已认证研究数据集（1526 场），result_retrieved_at = 导入时刻
+└── BALLDONTLIE_LIVE 运营期新完赛的真实结果，result_retrieved_at = 首次取得时刻
+```
+
+- 球队实力只消费 `result_retrieved_at < 预测截止` 的比赛（PIT 门禁）。
+- 覆盖**全部**合法常规赛结果，不只覆盖「有影子预测」的比赛——否则漏采会让后续实力失真。
+- 季后赛按 `postseason` 排除；字段缺失且比赛在 5–9 月时保守排除。
+- 认证种子与线上结果冲突时**不覆盖**，写 `history_conflicts` 交人工裁决。
+
+### 14.5 漏采三类归因
+
+见 `docs/basketball-shadow-operations.md` 第 6 节。核心结论：
+`capture_attempts` 计数器会在「整段窗口没跑过周期」时保持 0，
+因此漏采必须由「赛程生命周期 × 预测记录 × 运行记录」独立推导。
+
+### 14.6 授权分级
+
+| 级别 | 内容 | 本阶段状态 |
+| --- | --- | --- |
+| G1 | 离线开发、测试、模拟运行 | 已完成 |
+| G2 | 有界真实请求（赛程 + 结果 + 赛前预测） | 已执行 |
+| G3 | 注册并启用长期系统任务 | **未授权**，仅完成计划生成与离线验证 |
+
+`shadow-scheduler-install` 未带 `--authorize-scheduler-install` 时只返回计划。

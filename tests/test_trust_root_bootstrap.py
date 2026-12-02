@@ -25,7 +25,7 @@ from utils.trust_root_bootstrap import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "4f4da993a27dc0c5362f38bc228b463ba364999b"
-SCOPE_VERSION = "offline-root-pilot-v14-basketball-prospective-shadow"
+SCOPE_VERSION = "offline-root-pilot-v15-basketball-shadow-operations"
 ALLOWED_PATHS = frozenset((
     # trust-root pilot scope (unchanged)
     "utils/trust_root_bootstrap.py",
@@ -210,6 +210,12 @@ ALLOWED_PATHS = frozenset((
     "research/shadow.py",
     "tools/nba_shadow_live.py",
     "tests/test_research_shadow.py",
+    # automated shadow operations: scheduler, lifecycle, incremental history, budget
+    "research/ops.py",
+    "tools/nba_shadow_ops.py",
+    "tools/nba_shadow_scheduler.py",
+    "tests/test_research_ops.py",
+    "docs/basketball-shadow-operations.md",
     ".gitignore"))
 
 
